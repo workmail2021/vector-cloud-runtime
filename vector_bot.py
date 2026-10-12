@@ -2954,6 +2954,20 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             "reply_markup": get_construction_objects_markup()
         })
         return
+    elif text_lower in ["/cleanup", "/чистка", "чистка чата", "очистить чат"]:
+        if sender_chat_id == AUTHORIZED_CHAT_ID:
+            send_api_request("sendMessage", {
+                "chat_id": sender_chat_id,
+                "text": "<b>БЕЗОПАСНАЯ ОЧИСТКА ЧАТА</b>\n\nСтарые сообщения удаляются. Главное меню остается на экране.",
+                "parse_mode": "HTML"
+            })
+            try:
+                from auto_chat_cleaner_and_sorter import run_chat_sort_and_cleanup
+                run_chat_sort_and_cleanup()
+            except Exception:
+                pass
+            send_main_dashboard(sender_chat_id)
+            return
 
     # 0.0 СТРОЙКОНТРОЛЬ 615-ФЗ: ГОЛОСОВЫЕ И ТЕКСТОВЫЕ РАПОРТЫ С ОБЪЕКТА
     is_construction_report = (

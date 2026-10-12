@@ -213,15 +213,10 @@ def autonomous_scheduler_247():
                 except Exception as e:
                     log_error("AutonomousScheduler", "yandex_reviews", f"Ошибка проверки отзывов Яндекс.Карт: {e}", exc=e)
 
-            # 6. Автоматический разбор и зачистка чата Telegram (2 раза в день: в 10:00 и в 20:00)
-            if current_hour in [10, 20] and current_min >= 0 and f"{today_str}_{current_hour}" != last_chat_sort_slot:
-                try:
-                    from auto_chat_cleaner_and_sorter import run_chat_sort_and_cleanup
-                    run_chat_sort_and_cleanup()
-                    last_chat_sort_slot = f"{today_str}_{current_hour}"
-                    log_info("AutonomousScheduler", "chat_sort_cleanup", f"Плановый авторазбор и зачистка чата выполнены ({last_chat_sort_slot}).")
-                except Exception as e:
-                    log_error("AutonomousScheduler", "chat_sort_cleanup", f"Ошибка авто-разбора чата: {e}", exc=e)
+            # 6. Автоматический разбор и зачистка чата Telegram (ОТКЛЮЧЕНО)
+            # Примечание: фоновая зачистка чата по расписанию отключена, чтобы не удалять диалог
+            # и не сбрасывать бота в экран со кнопкой "Старт".
+            pass
 
         except Exception as sched_err:
             log_error("AutonomousScheduler", "loop", f"Ошибка цикла планировщика: {sched_err}", exc=sched_err)
