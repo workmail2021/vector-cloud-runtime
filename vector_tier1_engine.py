@@ -5,8 +5,8 @@
 Реализует золотые стандарты корпоративной продуктивности (Notion AI, Raycast, Granola/Otter.ai, Linear):
 1. Interactive 1-Click Task Engine (Управление чек-листами с переключателями Done/Pending/Fire прямо в карточке).
 2. Voice-to-Executive Summary (Структурирование аудио/текста в Суть, Задачи, Суммы и Авто-категорию).
-3. Строительный модуль 615-ФЗ & Авто-учет КС-2 (Привязка расходов, материалов и дефектов к объектам).
-4. Global Smart Search (Быстрый поиск по всем заметкам, задачам, расходам и документам 615-ФЗ).
+3. Финансовый модуль (Учет расходов, бюджетов и привязка к категориям).
+4. Global Smart Search (Быстрый поиск по всем заметкам, задачам и расходам).
 """
 
 import os
@@ -28,9 +28,7 @@ EXPENSES_PATH = EXPENSES_JSON_PATH
 NOTES_PATH = NOTES_JSON_PATH
 REMINDERS_PATH = REMINDERS_JSON_PATH
 NOTES_DIR = os.path.join(PROJECT_ROOT, "База_Заметок")
-CONSTRUCTION_DIR = os.path.join(PROJECT_ROOT, "Работа", "615")
-
-OBJECTS_615 = [
+KNOWN_LOCATIONS = [
     "ДУБОВКА", "КОТОВО", "МИХАЙЛОВКА", "СЕРАФИМОВИЧ",
     "СУРОВИКИНО", "ФРОЛОВО", "КРАСНОСЛОБОДСК"
 ]
@@ -43,10 +41,10 @@ def load_tasks():
         except Exception:
             pass
     default_tasks = [
-        {"id": 1, "text": "Проверить акты скрытых работ (АОСР) на объекте Дубовка", "category": "Работа", "priority": "high", "status": "pending", "created_at": "2026-08-27"},
-        {"id": 2, "text": "Сверить накопительную ведомость КС-2 по кровле Котово", "category": "Работа", "priority": "high", "status": "pending", "created_at": "2026-08-27"},
+        {"id": 1, "text": "Организовать документы в личном облаке", "category": "Общее", "priority": "high", "status": "pending", "created_at": "2026-08-27"},
+        {"id": 2, "text": "Проверить входящую почту Mail.ru", "category": "Работа", "priority": "high", "status": "pending", "created_at": "2026-08-27"},
         {"id": 3, "text": "Утренний замер готовности (ЧСС, rMSSD, Штанге) в Mini App", "category": "Спорт", "priority": "high", "status": "done", "created_at": "2026-08-27"},
-        {"id": 4, "text": "Запустить антифрод-аудит сметных объемов и материалов 615-ФЗ", "category": "Работа", "priority": "medium", "status": "pending", "created_at": "2026-08-27"},
+        {"id": 4, "text": "Запустить аудит безопасности и проверить сессии", "category": "Общее", "priority": "medium", "status": "pending", "created_at": "2026-08-27"},
         {"id": 5, "text": "Контроль вечерней фазы фармакокоррекции (Ашваганда + Магний)", "category": "Спорт", "priority": "medium", "status": "pending", "created_at": "2026-08-27"}
     ]
     save_tasks(default_tasks)
@@ -108,7 +106,7 @@ def clear_completed_tasks():
 def get_tasks_hud_text(filter_mode="all", page=1, page_size=6):
     tasks = load_tasks()
     if filter_mode == "work":
-        filtered = [t for t in tasks if "работ" in str(t.get("category", "")).lower() or "615" in str(t.get("category", "")).lower()]
+        filtered = [t for t in tasks if "работ" in str(t.get("category", "")).lower()]
         title_tag = "РАБОТА"
     elif filter_mode == "sport":
         filtered = [t for t in tasks if "спорт" in str(t.get("category", "")).lower()]
@@ -167,7 +165,7 @@ def get_tasks_hud_text(filter_mode="all", page=1, page_size=6):
 def get_tasks_hud_markup(filter_mode="all", page=1, page_size=6):
     tasks = load_tasks()
     if filter_mode == "work":
-        filtered = [t for t in tasks if "работ" in str(t.get("category", "")).lower() or "615" in str(t.get("category", "")).lower()]
+        filtered = [t for t in tasks if "работ" in str(t.get("category", "")).lower()]
     elif filter_mode == "sport":
         filtered = [t for t in tasks if "спорт" in str(t.get("category", "")).lower()]
     elif filter_mode == "urgent":
@@ -231,7 +229,7 @@ def parse_executive_voice_summary(raw_text):
     t_lower = t_clean.lower()
 
     detected_obj = None
-    for obj in OBJECTS_615:
+    for obj in KNOWN_LOCATIONS:
         if obj.lower() in t_lower or obj[:5].lower() in t_lower:
             detected_obj = obj
             break
@@ -469,7 +467,7 @@ def search_all_ecosystem(query_str):
         if match:
             results["tasks"].append(t)
 
-    # 3. Поиск по расходам и объектам 615-ФЗ
+    # 3. Поиск по расходам и объектам
     expenses = load_expenses()
     for e in expenses:
         desc = str(e.get("description", "")).lower()
@@ -517,11 +515,11 @@ def format_search_results_card(results):
                 action_buttons.append({"text": f"Заметка #{n.get('id')}", "callback_data": f"note_view_{n.get('id')}"})
 
         if exp:
-            lines.append("<b>РАСХОДЫ & КС-2:</b>")
+            lines.append("<b>РАСХОДЫ:</b>")
             for e in exp[:4]:
-                lines.append(f" • <b>{e.get('amount', 0):,.0f} ₽</b> [{e.get('object', '615')}] — {html.escape(e.get('description', ''))[:45]}")
+                lines.append(f" • <b>{e.get('amount', 0):,.0f} ₽</b> [{e.get('object', 'Общий')}] — {html.escape(e.get('description', ''))[:45]}")
             lines.append("")
-            action_buttons.append({"text": "К Расходам 615-ФЗ", "callback_data": "nav_work"})
+            action_buttons.append({"text": "К Расходам", "callback_data": "nav_expenses"})
 
     keyboard = []
     if action_buttons:
@@ -534,7 +532,7 @@ def format_search_results_card(results):
 
 def get_object_budget_hud(obj_name: str):
     """
-    Формирует интерактивный дашборд бюджета и расходов конкретного объекта 615-ФЗ.
+    Формирует интерактивный дашборд бюджета и расходов конкретного объекта.
     """
     obj_clean = obj_name.strip().upper()
     expenses = load_expenses()
@@ -542,7 +540,7 @@ def get_object_budget_hud(obj_name: str):
     
     total_spent = sum([float(e.get("amount", 0)) for e in obj_expenses])
     
-    # Лимиты по объектам (базовые сметные ориентиры)
+    # Лимиты по объектам (базовые ориентиры)
     OBJECT_LIMITS = {
         "КОТОВО": 500000.0,
         "ДУБОВКА": 350000.0,
@@ -559,7 +557,7 @@ def get_object_budget_hud(obj_name: str):
     bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
     
     lines = [
-        f"<b>ОБЪЕКТ 615-ФЗ // {obj_clean}</b>",
+        f"<b>БЮДЖЕТ ОБЪЕКТА // {obj_clean}</b>",
         "────────────────────────────────────────",
         f"<b>Израсходовано:</b> <b>{total_spent:,.0f} ₽</b> из {budget_limit:,.0f} ₽",
         f"<b>Освоение сметы:</b> <code>[{bar}] {pct}%</code> (Остаток: <b>{rem:,.0f} ₽</b>)\n",
@@ -578,7 +576,7 @@ def get_object_budget_hud(obj_name: str):
     markup = {
         "inline_keyboard": [
             [{"text": f"Добавить расход ({obj_clean})", "callback_data": f"exp_add_prompt_{obj_clean}"}],
-            [{"text": "« Ко всем объектам 615-ФЗ", "callback_data": "nav_work"}]
+            [{"text": "« В Главное Меню", "callback_data": "nav_main"}]
         ]
     }
     return "\n".join(lines), markup

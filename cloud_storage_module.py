@@ -2,7 +2,7 @@
 """
 ИИ-ВЕКТОР: Модуль Приватного Облачного Хранилища 4.0 (Private Cloud Vault 4.0).
 Обеспечивает 100% независимое личное облако на ПК + интеграция с Telegram и Google Диском:
-- Работа (ПК + Telegram + Google Диск) — ООО «Компания Парадигма», 615-ФЗ, сметы, акты.
+- Работа (ПК + Telegram + Google Диск) — ООО «Компания Парадигма», сметы, акты.
 - Аудио_и_Совещания (ПК + Telegram) — Аудиозаписи планерок, встреч и звонков.
 - Google_Диск — Зеркало облачных документов Google Drive.
 - Общее (Telegram Cloud) — Универсальное безлимитное хранилище документов и файлов в Telegram.
@@ -18,7 +18,7 @@ import shutil
 import html
 import math
 
-CLOUD_BASE_DIR = os.path.expanduser("~/Документы/Облачное_Хранилище")
+CLOUD_BASE_DIR = "/home/home/Документы/2/Облачное_Хранилище"
 INDEX_FILE = os.path.join(CLOUD_BASE_DIR, "cloud_index.json")
 GDRIVE_BASE_DIR = os.path.expanduser("~/GoogleDrive")
 CLOUD_PAGE_SIZE = 5
@@ -45,19 +45,76 @@ CLOUD_PAGE_STATE = ThreadSafeCloudState()
 CLOUD_CAT_STATE = ThreadSafeCloudState()
 _INDEX_LOCK = threading.Lock()
 
+def resolve_cloud_file_path(entry: dict) -> str:
+    """
+    Интеллектуальное самоисцеление путей к файлам облака.
+    Если путь не существует на диске, выполняет сканирование рабочих папок
+    /home/home/Документы/2 (Спорт, Работа, База_Заметок, Аудиозаписи и др.) и автоматически
+    обновляет запись в индексе.
+    """
+    if not entry or not isinstance(entry, dict):
+        return ""
+    p = entry.get("path", "")
+    if p and os.path.exists(p):
+        return p
+
+    candidates = [entry.get("original_name"), entry.get("saved_name")]
+    if p:
+        candidates.append(os.path.basename(p))
+
+    base_dirs = [
+        "/home/home/Документы/2",
+        "/home/home/Документы/2/Облачное_Хранилище",
+        os.path.expanduser("~/Документы/Облачное_Хранилище"),
+        os.path.expanduser("~/Документы/2")
+    ]
+
+    for base_root in base_dirs:
+        if not os.path.exists(base_root):
+            continue
+        for root, dirs, files in os.walk(base_root):
+            if "/." in root:
+                continue
+            for cand in candidates:
+                if not cand:
+                    continue
+                if cand in files:
+                    found_path = os.path.join(root, cand)
+                    entry["path"] = found_path
+                    try:
+                        entry["size_bytes"] = os.path.getsize(found_path)
+                    except Exception:
+                        pass
+                    return found_path
+                clean_cand = cand.split('_', 2)[-1] if '_' in cand else cand
+                for f in files:
+                    if clean_cand and (clean_cand == f or clean_cand in f):
+                        found_path = os.path.join(root, f)
+                        entry["path"] = found_path
+                        try:
+                            entry["size_bytes"] = os.path.getsize(found_path)
+                        except Exception:
+                            pass
+                        return found_path
+    return p
+
 def sanitize_cloud_filename(name: str) -> str:
-    """ Безопасно очищает имя файла от path traversal (../), спецсимволов и экранирует опасные исполняемые расширения """
+    """ Безопасно очищает имя файла от path traversal (../), спецсимволов, эмодзи и экранирует опасные исполняемые расширения """
     if not name:
         return f"file_{int(time.time())}.dat"
     clean = os.path.basename(name).strip()
     clean = re.sub(r'[\/\\:\*\?"<>\|\x00-\x1f]', '_', clean)
     clean = re.sub(r'\.{2,}', '.', clean)
+    clean = re.sub(r'[\U00010000-\U0010ffff\u2600-\u27bf]', '', clean).strip()
     if not clean or clean.startswith('.'):
         clean = f"file_{int(time.time())}" + clean
     base, ext = os.path.splitext(clean)
     if len(base) > 80:
         base = base[:80]
-    dangerous_exts = {".exe", ".bat", ".cmd", ".ps1", ".vbs", ".scr"}
+    dangerous_exts = {
+        ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".scr",
+        ".sh", ".bash", ".bin", ".run", ".desktop", ".elf", ".so"
+    }
     if ext.lower() in dangerous_exts:
         ext = ext + ".safe"
     return f"{base}{ext}"
@@ -219,8 +276,8 @@ def detect_category(file_name, default_category="3_Общее"):
     if any(kw in name_lower for kw in ["бокс", "спорт", "тренир", "спарринг", "ufc", "перчатк", "лап", "офп", "сфп", "метод", "раунд", "янсен", "селуянов", "пульс", "чсс", "rmssd", "ортопроба", "штанге", "фармакол"]):
         return "1_Спорт"
     
-    # 2. 2_Работа (615-ФЗ, Котово, Парадигма, сметы, КС-2, акты, договоры)
-    elif any(kw in name_lower for kw in ["615", "шестьсот", "парадигм", "котово", "михайловк", "лавров", "дубовк", "смета", "кс-2", "кс-3", "технадзор", "работ", "договор", "объект", "дефект", "акт", "орлов", "распоряжен", "капремонт", "аоср"]):
+    # 2. 2_Работа (Котово, Парадигма, сметы, КС-2, акты, договоры)
+    elif any(kw in name_lower for kw in ["шестьсот", "парадигм", "котово", "михайловк", "лавров", "дубовк", "смета", "кс-2", "кс-3", "технадзор", "работ", "договор", "объект", "дефект", "акт", "орлов", "распоряжен", "капремонт", "аоср"]):
         return "2_Работа"
     
     # 3. 3_Общее (документы, медиа, аудио, семейное, прочее)
@@ -239,9 +296,9 @@ def detect_explicit_cloud_category(text):
         return "1_Спорт", clean
 
     # 2. Работа
-    if any(kw in t_lower for kw in ["в работу", "по работе", "папка работа", "папку работа", "сохрани в работу", "в 615", "по 615", "#работа", "#615", "#615фз"]):
-        clean = re.sub(r'^(?:добавь|сохрани|сохранить|запиши|внеси|перенеси)?\s*(?:в\s+облаке\s+папка|в\s+облако\s+папка|в\s+облаке|в\s+облако|в|к|по)?\s*(?:папку|папка|раздел)?\s*(?:работа|работу|работе|615|615-фз|615фз)\s*(?:от|для)?\s*:?\s*', '', text, flags=re.I).strip()
-        clean = re.sub(r'#(?:работа|615|615фз|парадигма)', '', clean, flags=re.I).strip()
+    if any(kw in t_lower for kw in ["в работу", "по работе", "папка работа", "папку работа", "сохрани в работу", "#работа"]):
+        clean = re.sub(r'^(?:добавь|сохрани|сохранить|запиши|внеси|перенеси)?\s*(?:в\s+облаке\s+папка|в\s+облако\s+папка|в\s+облаке|в\s+облако|в|к|по)?\s*(?:папку|папка|раздел)?\s*(?:работа|работу|работе)\s*(?:от|для)?\s*:?\s*', '', text, flags=re.I).strip()
+        clean = re.sub(r'#(?:работа|парадигма)', '', clean, flags=re.I).strip()
         return "2_Работа", clean
 
     # 3. Общее
@@ -261,30 +318,60 @@ def move_cloud_file_category(file_id, new_category):
             return True, f"Файл #{file_id} перемещен в папку «{new_category}»!"
     return False, "Файл не найден в базе."
 
-def upload_and_save_to_cloud_channel(src_path: str, original_name: str, category: str = "Все про бокс",
-                                      tg_channel_id: int = -1003991229709, bot_token: str = None) -> dict:
+def upload_and_save_to_cloud_channel(src_path: str, original_name: str, category: str = "3_Общее",
+                                      tg_channel_id: int = -1003991229709, bot_token: str = None,
+                                      message_thread_id: int = None) -> dict:
     """
-    Выгружает файл в приватный Telegram-канал (cloud-хранилище),
+    Выгружает файл в приватный Telegram-канал/форум (cloud-хранилище),
     получает tg_message_id из ответа и сохраняет запись в индекс.
-    Гарантирует корректную работу FallBack-восстановления.
+    Для категории «Работа» выполняет шифрование Zero-Knowledge AES-256 перед отправкой в Telegram.
+    При передаче message_thread_id файл публикуется строго в целевой топик форума (например, 158 для «Все про бокс»).
     """
     import urllib.request
     tg_msg_id = None
+    upload_path = src_path
+    upload_name = original_name
+    is_work = category in ["2_Работа", "Работа"]
 
-    if bot_token and os.path.exists(src_path):
+    if not bot_token:
+        try:
+            from core.config import load_config
+            cfg = load_config()
+            bot_token = cfg.get("telegram_bot_token") or cfg.get("bot_token")
+        except Exception:
+            pass
+
+    if is_work and os.path.exists(src_path):
+        try:
+            from cloud_crypto_engine import encrypt_file_for_cloud
+            enc_res = encrypt_file_for_cloud(src_path)
+            if enc_res and enc_res.get("success"):
+                upload_path = enc_res["enc_path"]
+                upload_name = f"{original_name}.enc"
+        except Exception as e:
+            print(f"[!] Ошибка подготовки зашифрованного файла для TG Cloud: {e}")
+
+    if bot_token and os.path.exists(upload_path):
         try:
             import mimetypes
             boundary = "----BotAPIBoundary7x9k"
-            mime_type = mimetypes.guess_type(original_name)[0] or "application/octet-stream"
-            is_video = mime_type.startswith("video/")
+            mime_type = mimetypes.guess_type(upload_name)[0] or "application/octet-stream"
+            is_video = mime_type.startswith("video/") and not is_work
             field = "video" if is_video else "document"
-            with open(src_path, "rb") as f:
+            with open(upload_path, "rb") as f:
                 file_data = f.read()
-            body = (
+            body_parts = [
                 f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{tg_channel_id}\r\n"
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{original_name}\"\r\n"
+            ]
+            if message_thread_id:
+                body_parts.append(
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"message_thread_id\"\r\n\r\n{message_thread_id}\r\n"
+                )
+            body_parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{upload_name}\"\r\n"
                 f"Content-Type: {mime_type}\r\n\r\n"
-            ).encode() + file_data + f"\r\n--{boundary}--\r\n".encode()
+            )
+            body = "".join(body_parts).encode() + file_data + f"\r\n--{boundary}--\r\n".encode()
             api_url = f"https://api.telegram.org/bot{bot_token}/send{'Video' if is_video else 'Document'}"
             req = urllib.request.Request(api_url, data=body,
                                           headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
@@ -296,9 +383,10 @@ def upload_and_save_to_cloud_channel(src_path: str, original_name: str, category
             print(f"[!] Ошибка выгрузки файла в TG Cloud: {e}")
 
     return save_file_to_cloud(src_path, original_name, category=category,
-                               tg_message_id=tg_msg_id, tg_channel_id=tg_channel_id)
+                               tg_message_id=tg_msg_id, tg_channel_id=tg_channel_id,
+                               encrypt=is_work, message_thread_id=message_thread_id)
 
-def save_file_to_cloud(src_path, original_name, category=None, tg_message_id=None, tg_channel_id=None):
+def save_file_to_cloud(src_path, original_name, category=None, tg_message_id=None, tg_channel_id=None, encrypt=False, message_thread_id=None):
     init_cloud()
     clean_original_name = sanitize_cloud_filename(original_name)
     
@@ -307,6 +395,10 @@ def save_file_to_cloud(src_path, original_name, category=None, tg_message_id=Non
     
     cat_dir = os.path.join(CLOUD_BASE_DIR, category)
     os.makedirs(cat_dir, exist_ok=True)
+    try:
+        os.chmod(cat_dir, 0o700)
+    except Exception:
+        pass
     
     file_sha256 = calculate_file_sha256(src_path) if os.path.exists(src_path) else ""
     index = load_cloud_index()
@@ -319,6 +411,8 @@ def save_file_to_cloud(src_path, original_name, category=None, tg_message_id=Non
                 if tg_message_id and not existing.get("tg_message_id"):
                     existing["tg_message_id"] = tg_message_id
                     existing["tg_channel_id"] = tg_channel_id
+                    if message_thread_id:
+                        existing["message_thread_id"] = message_thread_id
                     updated = True
                 if updated:
                     save_cloud_index(index)
@@ -331,15 +425,37 @@ def save_file_to_cloud(src_path, original_name, category=None, tg_message_id=Non
     dest_path = os.path.join(cat_dir, safe_name)
     
     file_size = 0
+    is_encrypted = False
     if os.path.exists(src_path):
         try:
             shutil.copy2(src_path, dest_path)
             file_size = os.path.getsize(dest_path)
+            try:
+                os.chmod(dest_path, 0o600)
+            except Exception:
+                pass
         except Exception:
             file_size = os.path.getsize(src_path) if os.path.exists(src_path) else 0
 
-    # Если категория Работа — также синхронизируем в Google Drive
-    if category == "Работа" and os.path.exists(dest_path):
+    # Автоматическое Zero-Knowledge AES-256 шифрование для файлов категории "2_Работа" или по прямому флагу
+    if (category in ["2_Работа", "Работа"] or encrypt) and os.path.exists(dest_path):
+        try:
+            from cloud_crypto_engine import encrypt_file_for_cloud
+            enc_res = encrypt_file_for_cloud(dest_path)
+            if enc_res and enc_res.get("success"):
+                dest_path = enc_res["enc_path"]
+                file_sha256 = enc_res.get("sha256", file_sha256)
+                file_size = enc_res.get("enc_size", file_size)
+                is_encrypted = True
+                try:
+                    os.chmod(dest_path, 0o600)
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"[!] Предупреждение: ошибка AES-256 шифрования: {e}")
+
+    # Если категория Работа — также синхронизируем в Google Drive (в открытом виде только если не шифровано)
+    if category in ["Работа", "2_Работа"] and os.path.exists(dest_path) and not is_encrypted:
         try:
             gdrive_work = os.path.join(GDRIVE_BASE_DIR, "Работа")
             os.makedirs(gdrive_work, exist_ok=True)
@@ -356,23 +472,26 @@ def save_file_to_cloud(src_path, original_name, category=None, tg_message_id=Non
         "category": category,
         "size_bytes": file_size,
         "sha256": file_sha256,
-        "encrypted": False,
+        "encrypted": is_encrypted,
         "date": time.strftime("%Y-%m-%d %H:%M:%S")
     }
     if tg_message_id:
         entry["tg_message_id"] = tg_message_id
     if tg_channel_id:
         entry["tg_channel_id"] = tg_channel_id
+    if message_thread_id:
+        entry["message_thread_id"] = message_thread_id
 
     index.append(entry)
     save_cloud_index(index)
 
-    # Авто-индексация для полнотекстового поиска FTS5
-    try:
-        from cloud_ocr_search import index_file
-        index_file(dest_path, category)
-    except Exception:
-        pass
+    # Авто-индексация для полнотекстового поиска FTS5 (если не зашифровано)
+    if not is_encrypted:
+        try:
+            from cloud_ocr_search import index_file
+            index_file(dest_path, category)
+        except Exception:
+            pass
 
     return entry
 
@@ -435,11 +554,11 @@ def prepare_cloud_file_for_send(file_id: int):
     if not entry:
         return None, None, False
 
-    fpath = entry.get("path", "")
+    fpath = resolve_cloud_file_path(entry)
     orig_name = entry.get("original_name", "Файл")
-    is_enc = entry.get("encrypted", False) or fpath.endswith(".enc")
+    is_enc = entry.get("encrypted", False) or (fpath and fpath.endswith(".enc"))
 
-    if not os.path.exists(fpath):
+    if not fpath or not os.path.exists(fpath):
         return None, orig_name, False
 
     if is_enc:
@@ -457,6 +576,12 @@ def get_cloud_file_by_id(file_id):
     index = load_cloud_index()
     for e in index:
         if e.get("id") == file_id:
+            resolved = resolve_cloud_file_path(e)
+            if resolved and resolved != e.get("path"):
+                try:
+                    save_cloud_index(index)
+                except Exception:
+                    pass
             return e
     return None
 
@@ -516,8 +641,8 @@ def get_filtered_cloud_files(category_filter=None):
         # 1. Семейная
         if cf_norm in ["семейная", "семья", "фото", "семейное", "family", "семейные"] and ("семейн" in cat_norm or "семь" in cat_norm or "фото" in cat_norm or orig_lower.endswith((".jpg", ".jpeg", ".png", ".heic", ".webp"))):
             res.append(e)
-        # 2. Шестьсот пятнадцать
-        elif cf_norm in ["шестьсот пятнадцать", "615", "шестьсот", "работа", "work"] and ("шестьсот" in cat_norm or "615" in cat_norm or "работ" in cat_norm or "парадигм" in orig_lower):
+        # 2. Работа
+        elif cf_norm in ["работа", "work"] and ("работ" in cat_norm or "парадигм" in orig_lower):
             res.append(e)
         # 3. Все про бокс
         elif cf_norm in ["все про бокс", "бокс", "спорт", "тренировки"] and ("бокс" in cat_norm or "спорт" in cat_norm or any(kw in orig_lower for kw in ["бокс", "ufc", "спорт", "boxing"])):
@@ -602,7 +727,7 @@ def get_cloud_manage_folders_text():
     
     lines.append("\n<i>Также можно надиктовать голосом:</i>")
     lines.append("• <code>Создай папку Личное</code>")
-    lines.append("• <code>Переименуй папку Работа в 615</code>")
+    lines.append("• <code>Переименуй папку Работа в Архив</code>")
     lines.append("• <code>Удали папку Старое</code>")
     return "\n".join(lines)
 
@@ -632,7 +757,7 @@ def get_cloud_list_text(chat_id, category="all"):
     cat_titles = {
         "all": "ВСЕ ФАЙЛЫ",
         "семейная": "СЕМЕЙНАЯ",
-        "шестьсот пятнадцать": "ШЕСТЬСОТ ПЯТНАДЦАТЬ (615)",
+        "работа": "РАБОТА",
         "все про бокс": "ВСЕ ПРО БОКС",
         "документы": "ДОКУМЕНТЫ",
         "общее": "ОБЩЕЕ",
@@ -712,7 +837,7 @@ def set_cloud_channel(channel_identifier):
 def get_cloud_hashtag(category):
     c = str(category).lower()
     if "семейн" in c or "семь" in c or "фото" in c: return "#семья #фото"
-    if "шестьсот" in c or "615" in c or "работ" in c or "парадигм" in c: return "#615фз #работа"
+    if "работ" in c or "парадигм" in c: return "#работа"
     if "бокс" in c or "спорт" in c: return "#бокс #спорт"
     if "документ" in c or "паспорт" in c: return "#документы"
     if "общее" in c or "общая" in c: return "#общее"
@@ -731,7 +856,16 @@ def get_cloud_file_detail_text(file_id):
     cat_name = f.get("category", "")
     tag = get_cloud_hashtag(cat_name)
     path = f.get("path", "")
-    exists_str = "Доступен" if os.path.exists(path) else "В Telegram Cloud"
+    is_enc = f.get("encrypted", False) or (path and path.endswith(".enc"))
+    enc_str = "Zero-Knowledge AES-256 [E2EE]" if is_enc else "Стандартный (Plain)"
+    
+    if path and os.path.exists(path):
+        exists_str = "Локально на ПК (chmod 600)"
+    elif f.get("tg_message_id"):
+        exists_str = f"В Telegram Cloud (ID #{f.get('tg_message_id')})"
+    else:
+        exists_str = "Индекс (Ожидает синхронизации)"
+
     chan = get_cloud_channel()
     chan_str = f"<code>{chan}</code>" if chan else "<i>не привязан</i>"
 
@@ -740,10 +874,11 @@ def get_cloud_file_detail_text(file_id):
         f"• Название: <b>{name}</b>\n"
         f"• Раздел: <code>{cat_name}</code> (хэштег: <b>{tag}</b>)\n"
         f"• Размер: <b>{size_str}</b>\n"
+        f"• Защита: <b>{enc_str}</b>\n"
+        f"• Хранение: <i>{exists_str}</i>\n"
         f"• Дата добавления: <i>{date_str}</i>\n"
-        f"• Статус: {exists_str}\n"
         f"• Привязанный канал: {chan_str}\n\n"
-        f"<i>Выберите действие ниже: получить файл в чат или отправить прямо в ваш Telegram-канал c хэштегом!</i>"
+        f"<i>Выберите действие ниже: получить файл в чат или отправить прямо в ваш Telegram-канал c хэштегом.</i>"
     )
     return text
 

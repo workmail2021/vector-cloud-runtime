@@ -2,7 +2,7 @@
 """
 ИИ-ВЕКТОР: Raycast-Style Telegram Inline Mode (Inline Query Handler 1.0)
 Позволяет вызывать бота прямо из любого чата через @vsr_guard_bot:
-- @vsr_guard_bot 615 [объект] -> Статус объекта, открытые задачи и бюджет в 1 клик.
+- @vsr_guard_bot work [объект] -> Статус объекта, открытые задачи и бюджет в 1 клик.
 - @vsr_guard_bot pass [сервис] -> Быстрый защищенный доступ к паролям.
 - @vsr_guard_bot note [поиск] -> Мгновенная отправка нужной заметки в чат.
 - @vsr_guard_bot help -> Интерактивная подсказка быстрых команд.
@@ -45,14 +45,14 @@ def handle_inline_query(inline_query: dict):
     results = []
     q_lower = raw_query.lower()
 
-    # ── 1. КОМАНДЫ ПО ОБЪЕКТАМ 615-ФЗ ─────────────────────────────
-    if "615" in q_lower or any(obj in q_lower for obj in ["котово", "дубовк", "михайловк", "фролово"]):
+    # ── 1. КОМАНДЫ ПО ОБЪЕКТАМ ─────────────────────────────
+    if any(obj in q_lower for obj in ["котово", "дубовк", "михайловк", "фролово", "объект"]):
         from rag_knowledge_engine import query_rag_knowledge
-        summary = query_rag_knowledge(raw_query or "615 Котово")
+        summary = query_rag_knowledge(raw_query or "Котово")
         results.append({
             "type": "article",
-            "id": "inline_615_" + hashlib.md5(raw_query.encode()).hexdigest()[:8],
-            "title": "[615-ФЗ] Статус и расходы",
+            "id": "inline_obj_" + hashlib.md5(raw_query.encode()).hexdigest()[:8],
+            "title": "[ОБЪЕКТЫ] Статус и расходы",
             "description": "Сводка бюджета, КС-2 и открытых задач по объекту",
             "input_message_content": {
                 "message_text": summary.get("text", "Нет данных"),
@@ -122,11 +122,11 @@ def handle_inline_query(inline_query: dict):
         results = [
             {
                 "type": "article",
-                "id": "inline_hud_615",
-                "title": "[615-ФЗ] Объекты (Котово / Дубовка)",
-                "description": "Напечатайте: @vsr_guard_bot 615",
+                "id": "inline_hud_obj",
+                "title": "[ОБЪЕКТЫ] Сводка (Котово / Дубовка)",
+                "description": "Напечатайте: @vsr_guard_bot Котово",
                 "input_message_content": {
-                    "message_text": "<b>615-ФЗ:</b> Для сводки введите: <code>@vsr_guard_bot 615 Котово</code>",
+                    "message_text": "<b>Объекты:</b> Для сводки введите: <code>@vsr_guard_bot Котово</code>",
                     "parse_mode": "HTML"
                 }
             },

@@ -236,7 +236,7 @@ SPORT_KEYWORDS = [
     "нокаут", "тейп", "бинт", "капа", "скакалк", "trx", "медбол", "эспандер"
 ]
 WORK_KEYWORDS = [
-    "работ", "стройк", "объект", "смет", "615", "акт", "подрядчик", "совещан", "договор",
+    "работ", "стройк", "объект", "смет", "акт", "подрядчик", "совещан", "договор",
     "котово", "михайловка", "парадигм", "инженер", "прораб", "дгх", "фонд", "кс-2", "кс-3",
     "теплотрасс", "водоканал", "концесси", "откос", "щебень", "брак", "субподрядчик",
     "44-фз", "223-фз", "заказчик", "гнб", "производственн"
@@ -359,7 +359,7 @@ def classify_note_category(text, old_category=""):
     
     if any(k in old_lower for k in ["спорт", "бокс", "академическ", "книги", "сфп", "фитнес"]):
         return "Спорт"
-    if any(k in old_lower for k in ["работ", "стройка", "615"]):
+    if any(k in old_lower for k in ["работ", "стройка"]):
         return "Работа"
         
     s_score = sum(1 for k in SPORT_KEYWORDS if k in t_lower)
@@ -814,7 +814,7 @@ def get_main_dashboard_markup():
 def get_construction_markup():
     return {
         "inline_keyboard": [
-            [{"text": "Объекты (Контейнеры 615-ФЗ)", "callback_data": "const_objects_list"}],
+            [{"text": "Объекты (Контейнеры объектов)", "callback_data": "const_objects_list"}],
             [{"text": "Сводка объектов", "callback_data": "const_summary"}, {"text": "Антифрод & Брак", "callback_data": "const_audit"}],
             [{"text": "Накопительная КС-2", "callback_data": "const_ks2"}, {"text": "Скачать АОСР (.docx)", "callback_data": "const_aosr_last"}],
             [{"text": "« В Главное Меню", "callback_data": "nav_main"}]
@@ -2124,7 +2124,7 @@ def handle_callback(cb):
         edit_card(chat_id, msg_id, "\n".join(ks2_lines), get_construction_markup())
     elif cb_data == "const_aosr_last":
         import glob
-        acts_dir = "/home/home/Документы/2/Работа/615/4_Инженерные_Заключения_и_Акты"
+        acts_dir = "/home/home/Документы/2/Работа/архив_актов"
         docx_files = glob.glob(os.path.join(acts_dir, "*.docx"))
         if docx_files:
             latest_docx = max(docx_files, key=os.path.getmtime)
@@ -2133,7 +2133,7 @@ def handle_callback(cb):
         else:
             send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "[!] Пока нет сгенерированных актов АОСР."})
     elif cb_data == "const_objects_list":
-        edit_card(chat_id, msg_id, "<b>ОБЪЕКТЫ КАПРЕМОНТА (615-ФЗ) — ООО «ПАРАДИГМА»:</b>\n\nВыберите объект для перехода в единый контейнер (финансы, задачи, сметы и заметки):", get_construction_objects_markup())
+        edit_card(chat_id, msg_id, "<b>ОБЪЕКТЫ СТРОИТЕЛЬНОГО КОНТРОЛЯ — ООО «ПАРАДИГМА»:</b>\n\nВыберите объект для перехода в единый контейнер (финансы, задачи, сметы и заметки):", get_construction_objects_markup())
     elif cb_data.startswith("obj_card_"):
         obj_id = cb_data.replace("obj_card_", "")
         card_text = get_object_container_card_text(obj_id)
@@ -2149,7 +2149,7 @@ def handle_callback(cb):
         briefing_text = generate_morning_briefing_text()
         briefing_markup = {
             "inline_keyboard": [
-                [{"text": "К задачам дня", "callback_data": "nav_tasks"}, {"text": "К объектам 615-ФЗ", "callback_data": "const_objects_list"}],
+                [{"text": "К задачам дня", "callback_data": "nav_tasks"}, {"text": "К объектам", "callback_data": "const_objects_list"}],
                 [{"text": "« В раздел «Секретарь»", "callback_data": "nav_secretary"}]
             ]
         }
@@ -2223,7 +2223,7 @@ def handle_callback(cb):
     elif cb_data == "exec_save_expense":
         last_exec = LAST_EXECUTIVE_SUMMARY.get(chat_id)
         if last_exec and last_exec.get("amounts"):
-            last_obj = last_exec.get("object") or "ОБЩИЙ 615-ФЗ"
+            last_obj = last_exec.get("object") or "Общий"
             for a in last_exec["amounts"]:
                 save_expense_entry(a, last_exec.get("summary", "Расход с объекта"), obj_name=last_obj)
             answer_cb_async(cb_id, text=f"Расход записан в КС-2 ({last_obj})!")
@@ -2496,8 +2496,8 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         return
 
     # ==================== РЕЖИМ ВЛАДЕЛЬЦА (СЕРГЕЙ РОМАНОВ) ====================
-    # 0.00x КИБЕРБЕЗОПАСНОСТЬ & ЦЕНТР УПРАВЛЕНИЯ ПК
-    if text_lower in ["/security", "/sec", "киберзащита", "безопасность", "киберстраж", "защита", "кибер"]:
+    # 0.00x КИБЕРБЕЗОПАСНОСТЬ & ЦЕНТР УПРАВЛЕНИЯ ПК (Умный фильтр триггеров)
+    if text_lower in ["/security", "/sec", "/cyber", "киберзащита", "кибер-щит", "киберщит", "киберстраж", "центр защиты", "статус безопасности"]:
         send_api_request("sendMessage", {
             "chat_id": sender_chat_id,
             "text": get_cyber_security_dashboard_text(),
@@ -2532,7 +2532,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             from morning_audio_digest import synthesize_audio_digest
             voice_file = synthesize_audio_digest()
             if voice_file and os.path.exists(voice_file):
-                send_telegram_voice(sender_chat_id, voice_file, caption="<b>Персональный утренний аудио-брифинг 2026</b>\n<i>Погода • Дороги • 615-ФЗ • Бокс ЦСЕ</i>")
+                send_telegram_voice(sender_chat_id, voice_file, caption="<b>Персональный утренний аудио-брифинг 2026</b>\n<i>Погода • Дороги • Финансы • Бокс ЦСЕ</i>")
                 try:
                     os.remove(voice_file)
                 except Exception:
@@ -2634,7 +2634,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
 
         added_tasks = []
         for t_line in task_lines:
-            cat = "Работа" if any(w in t_line.lower() for w in ["615", "котово", "дубовка", "михайловка", "акт", "смета", "прораб", "объект", "кровл", "фасад"]) else ("Спорт" if any(w in t_line.lower() for w in ["бокс", "трен", "пульс", "кэмп", "спарринг", "штанге"]) else "Общее")
+            cat = "Работа" if any(w in t_line.lower() for w in ["котово", "дубовка", "михайловка", "акт", "смета", "прораб", "объект", "кровл", "фасад"]) else ("Спорт" if any(w in t_line.lower() for w in ["бокс", "трен", "пульс", "кэмп", "спарринг", "штанге"]) else "Общее")
             pri = "high" if any(w in t_line.lower() for w in ["срочно", "горит", "сегодня", "до завтра", "важно", "до пятницы"]) else "medium"
             nt = add_task(t_line, category=cat, priority=pri)
             added_tasks.append(nt)
@@ -2667,7 +2667,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
 
         added_tasks = []
         for t_line in task_lines:
-            cat = "Работа" if any(w in t_line.lower() for w in ["615", "котово", "дубовка", "михайловка", "акт", "смета", "прораб", "объект", "кровл", "фасад"]) else ("Спорт" if any(w in t_line.lower() for w in ["бокс", "трен", "пульс", "кэмп", "спарринг", "штанге"]) else "Общее")
+            cat = "Работа" if any(w in t_line.lower() for w in ["котово", "дубовка", "михайловка", "акт", "смета", "прораб", "объект", "кровл", "фасад"]) else ("Спорт" if any(w in t_line.lower() for w in ["бокс", "трен", "пульс", "кэмп", "спарринг", "штанге"]) else "Общее")
             pri = "high" if any(w in t_line.lower() for w in ["срочно", "горит", "важно", "главное", "утром"]) else "medium"
             nt = add_task(t_line, category=cat, priority=pri, deadline=tomorrow_iso)
             added_tasks.append(nt)
@@ -2755,7 +2755,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             }, files={"document": (os.path.basename(zip_file), open(zip_file, "rb"), "application/zip")})
             return
 
-    # 0.01f УМНЫЙ УЧЕТ РАСХОДОВ 615-ФЗ (Голос/текст: "Дубовка купили краску 28500", "расход 15000 бетон Котово", "потратили 4500 на бензин")
+    # 0.01f УМНЫЙ УЧЕТ РАСХОДОВ (Голос/текст: "Дубовка купили краску 28500", "расход 15000 бетон Котово", "потратили 4500 на бензин")
     exp_matched = False
     exp_amt = None
     exp_desc = ""
@@ -2811,11 +2811,12 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
     if exp_matched and exp_amt and exp_amt > 0:
         if not exp_target_obj:
             t_low = (exp_desc + " " + text).lower()
-            for obj in OBJECTS_615:
+            from vector_tier1_engine import KNOWN_LOCATIONS
+            for obj in KNOWN_LOCATIONS:
                 if obj.lower() in t_low or obj[:5].lower() in t_low:
                     exp_target_obj = obj
                     break
-        final_obj = exp_target_obj or "ОБЩИЙ 615-ФЗ"
+        final_obj = exp_target_obj or "Общий"
         save_expense_entry(exp_amt, exp_desc, obj_name=final_obj)
         from vector_tier1_engine import get_object_budget_hud
         hud_txt, hud_mk = get_object_budget_hud(final_obj)
@@ -2925,7 +2926,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
     elif text_lower in ["/secretary", "/секретарь", "секретарь"]:
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": get_secretary_dashboard_text(), "parse_mode": "HTML", "reply_markup": get_secretary_markup()})
         return
-    elif text_lower in ["/work", "/работа", "работа", "/construction", "/стройконтроль", "стройконтроль", "стройка", "615", "/615", "прораб", "объекты 615"] :
+    elif text_lower in ["/work", "/работа", "работа", "/construction", "/стройконтроль", "стройконтроль", "стройка", "прораб"]:
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": get_construction_dashboard_text(), "parse_mode": "HTML", "reply_markup": get_construction_markup()})
         return
     elif text_lower in ["/briefing", "/брифинг", "брифинг", "сводка дня", "план дня"]:
@@ -2949,7 +2950,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
     elif text_lower in ["/objects", "/объекты", "объекты", "список объектов"]:
         send_api_request("sendMessage", {
             "chat_id": sender_chat_id,
-            "text": "<b>ОБЪЕКТЫ КАПРЕМОНТА (615-ФЗ) — ООО «ПАРАДИГМА»:</b>\n\nВыберите объект для перехода в единый контейнер (финансы, сметы, задачи и заметки):",
+            "text": "<b>ОБЪЕКТЫ СТРОИТЕЛЬНОГО КОНТРОЛЯ — ООО «ПАРАДИГМА»:</b>\n\nВыберите объект для перехода в единый контейнер (финансы, сметы, задачи и заметки):",
             "parse_mode": "HTML",
             "reply_markup": get_construction_objects_markup()
         })
@@ -2969,9 +2970,9 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             send_main_dashboard(sender_chat_id)
             return
 
-    # 0.0 СТРОЙКОНТРОЛЬ 615-ФЗ: ГОЛОСОВЫЕ И ТЕКСТОВЫЕ РАПОРТЫ С ОБЪЕКТА
+    # 0.0 СТРОЙКОНТРОЛЬ: ГОЛОСОВЫЕ И ТЕКСТОВЫЕ РАПОРТЫ С ОБЪЕКТА
     is_construction_report = (
-        any(k in text_lower for k in ["победы 8", "школьная 6", "чапаева 1", "лаврова 6", "лаврова 11", "мира 149", "некрасова 26", "некрасова 1а", "котово", "михайловка", "краснослободск", "аоср", "акт скрытых работ", "стройконтроль", "615-фз", "парадигма"])
+        any(k in text_lower for k in ["победы 8", "школьная 6", "чапаева 1", "лаврова 6", "лаврова 11", "мира 149", "некрасова 26", "некрасова 1а", "котово", "михайловка", "краснослободск", "аоср", "акт скрытых работ", "стройконтроль", "парадигма"])
         and any(w in text_lower for w in ["заменили", "смонтировали", "проложили", "уложили", "впаяли", "труб", "муфт", "кран", "тройник", "траверс", "утеплител", "грунт", "гнб", "бурен", "прокол", "отчет", "рапорт", "готовност", "приписк", "брак", "смет", "кс-2", "кс-3"])
     )
     if is_construction_report:
@@ -3674,7 +3675,7 @@ def process_single_update(update):
     text = msg.get("text", "").strip() or caption
     if text:
         clean_header = re.sub(r'^[^\w\s\[]+', '', text).strip()
-        if clean_header.startswith(("ВЕКТОР", "ИИ-", "ГЛОБАЛЬНЫЙ", "ОТЧЕТ ПО 615-ФЗ", "ЕЖЕДНЕВНЫЙ", "ЗАМЕТКА #", "[Заметка #")):
+        if clean_header.startswith(("ВЕКТОР", "ИИ-", "ГЛОБАЛЬНЫЙ", "ОТЧЕТ ПО СТРОЙКОНТРОЛЮ", "ЕЖЕДНЕВНЫЙ", "ЗАМЕТКА #", "[Заметка #")):
             return
         process_command_text(sender_chat_id, text, is_voice=False)
 

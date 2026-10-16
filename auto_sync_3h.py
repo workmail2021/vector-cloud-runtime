@@ -51,6 +51,7 @@ def create_snapshots():
             bak = os.path.join(BACKUP_DIR, f"boxing_athletes_3h_{ts}.json")
             with open(bak, "w", encoding="utf-8") as f:
                 json.dump(d, f, ensure_ascii=False, indent=2)
+            os.chmod(bak, 0o600)
         except Exception as e:
             log(f"[!] Ошибка создания бэкапа Boxing: {e}")
 
@@ -61,6 +62,7 @@ def create_snapshots():
             bak = os.path.join(BACKUP_DIR, f"vector_notes_3h_{ts}.json")
             with open(bak, "w", encoding="utf-8") as f:
                 json.dump(n, f, ensure_ascii=False, indent=2)
+            os.chmod(bak, 0o600)
         except Exception as e:
             log(f"[!] Ошибка создания бэкапа Vector: {e}")
 

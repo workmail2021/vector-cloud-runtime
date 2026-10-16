@@ -40,7 +40,7 @@ BASE_DIR = "/home/home/Документы/2"
 WORK_DIR = os.path.join(BASE_DIR, "Работа")
 DEV_DIR = os.path.join(WORK_DIR, "Разработка", "Цифровой_прораб")
 ACTS_DIR = os.path.join(DEV_DIR, "шаблоны_актов")
-LEGACY_ACTS_DIR = os.path.join(WORK_DIR, "615", "4_Инженерные_Заключения_и_Акты")
+LEGACY_ACTS_DIR = os.path.join(WORK_DIR, "архив_актов")
 PROGRESS_FILE = os.path.join(DEV_DIR, "construction_progress.json")
 MASTER_SPEC_FILE = os.path.join(DEV_DIR, "psd_master_specifications.json")
 
@@ -371,8 +371,7 @@ def generate_aosr_document(parsed_data, output_format="docx"):
 
             docx_path = os.path.join(ACTS_DIR, f"{file_base}.docx")
             doc.save(docx_path)
-            
-            # Зеркало в 615
+            # Зеркало в архив актов
             try:
                 doc.save(os.path.join(LEGACY_ACTS_DIR, f"{file_base}.docx"))
             except Exception:
@@ -657,7 +656,7 @@ def get_object_container_data(obj_id: str) -> dict:
             "id": obj_id.lower(),
             "name": obj_id.upper(),
             "title": f"Объект {obj_id.upper()}",
-            "discipline": "Строительный контроль 615-ФЗ",
+            "discipline": "Строительный контроль",
             "match_keys": [obj_id.lower()]
         })
 
@@ -724,7 +723,7 @@ def get_object_container_card_text(obj_id: str) -> str:
     m = data["meta"]
     
     lines = [
-        f"<b>ОБЪЕКТ 615-ФЗ: {m['name']}</b>",
+        f"<b>ОБЪЕКТ: {m['name']}</b>",
         f"<i>{m['title']}</i>",
         f"• Направление: <b>{m['discipline']}</b>",
         f"• Организация: ООО «Компания Парадигма»\n",
