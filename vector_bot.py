@@ -1857,20 +1857,23 @@ def handle_callback(cb):
         CLOUD_CAT_STATE[chat_id] = cat
         CLOUD_PAGE_STATE[chat_id] = 1
         edit_card(chat_id, msg_id, get_cloud_list_text(chat_id, cat), get_cloud_list_markup(chat_id, cat))
-    elif cb_data == "cloud_page_prev":
+    elif cb_data.startswith("cloud_page_"):
         cat = CLOUD_CAT_STATE.get(chat_id, "all")
-        curr = CLOUD_PAGE_STATE.get(chat_id, 1)
-        CLOUD_PAGE_STATE[chat_id] = max(1, curr - 1)
-        edit_card(chat_id, msg_id, get_cloud_list_text(chat_id, cat), get_cloud_list_markup(chat_id, cat))
-    elif cb_data == "cloud_page_next":
-        cat = CLOUD_CAT_STATE.get(chat_id, "all")
-        curr = CLOUD_PAGE_STATE.get(chat_id, 1)
+        page_arg = cb_data.replace("cloud_page_", "")
         files = get_filtered_cloud_files(cat)
         max_p = max(1, math.ceil(len(files) / CLOUD_PAGE_SIZE))
-        CLOUD_PAGE_STATE[chat_id] = min(max_p, curr + 1)
+        curr = CLOUD_PAGE_STATE.get(chat_id, 1)
+        if page_arg == "prev":
+            CLOUD_PAGE_STATE[chat_id] = max(1, curr - 1)
+        elif page_arg == "next":
+            CLOUD_PAGE_STATE[chat_id] = min(max_p, curr + 1)
+        elif page_arg == "noop":
+            send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Текущий лист файлов в Облаке"})
+            return
+        elif page_arg.isdigit():
+            target_p = int(page_arg)
+            CLOUD_PAGE_STATE[chat_id] = max(1, min(max_p, target_p))
         edit_card(chat_id, msg_id, get_cloud_list_text(chat_id, cat), get_cloud_list_markup(chat_id, cat))
-    elif cb_data == "cloud_page_noop":
-        send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Текущий лист файлов в Облаке"})
     elif cb_data.startswith("cloud_file_"):
         file_id = int(cb_data.replace("cloud_file_", ""))
         edit_card(chat_id, msg_id, get_cloud_file_detail_text(file_id), get_cloud_file_detail_markup(file_id))

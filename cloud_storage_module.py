@@ -41,6 +41,18 @@ class ThreadSafeCloudState:
         with self._lock:
             self._data[chat_id] = value
 
+    def __getitem__(self, chat_id):
+        with self._lock:
+            return self._data.get(chat_id)
+
+    def __setitem__(self, chat_id, value):
+        with self._lock:
+            self._data[chat_id] = value
+
+    def __contains__(self, chat_id):
+        with self._lock:
+            return chat_id in self._data
+
 CLOUD_PAGE_STATE = ThreadSafeCloudState()
 CLOUD_CAT_STATE = ThreadSafeCloudState()
 _INDEX_LOCK = threading.Lock()
