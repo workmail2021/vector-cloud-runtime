@@ -10,7 +10,10 @@ import sys
 import re
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PARENT_DIR = os.path.abspath(os.path.join(BASE_DIR, ".."))
 sys.path.insert(0, BASE_DIR)
+if PARENT_DIR not in sys.path:
+    sys.path.insert(1, PARENT_DIR)
 
 # Строгий паттерн для обнаружения любых эмодзи и графических пиктограмм
 EMOJI_PATTERN = re.compile(r"[\U00010000-\U0010ffff\u2600-\u27ff\u2b50\u203c\u2049]")
@@ -115,8 +118,12 @@ class TestVectorZeroEmoji(unittest.TestCase):
 
     def test_06_weekly_reports_and_monitors(self):
         """Проверка еженедельных отчетов и мониторов"""
-        with open(os.path.join(BASE_DIR, "weekly_bot_audit.py"), "r", encoding="utf-8") as f:
+        report_path = os.path.join(BASE_DIR, "weekly_bot_audit.py")
+        if not os.path.exists(report_path):
+            report_path = os.path.join(PARENT_DIR, "weekly_bot_audit.py")
+        with open(report_path, "r", encoding="utf-8") as f:
             content = f.read()
+
         self.assertNotIn("🛡 <b>ЕЖЕНЕДЕЛЬНЫЙ", content)
         self.assertNotIn("🤖 <b>1. ТЕМА", content)
         self.assertNotIn("📸 <b>2. ТЕМА", content)

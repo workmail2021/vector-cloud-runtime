@@ -13,6 +13,7 @@ import os
 import sys
 import time
 import json
+import hashlib
 import urllib.request
 import urllib.parse
 import ssl
@@ -51,7 +52,6 @@ def create_snapshots():
             bak = os.path.join(BACKUP_DIR, f"boxing_athletes_3h_{ts}.json")
             with open(bak, "w", encoding="utf-8") as f:
                 json.dump(d, f, ensure_ascii=False, indent=2)
-            os.chmod(bak, 0o600)
         except Exception as e:
             log(f"[!] Ошибка создания бэкапа Boxing: {e}")
 
@@ -62,7 +62,6 @@ def create_snapshots():
             bak = os.path.join(BACKUP_DIR, f"vector_notes_3h_{ts}.json")
             with open(bak, "w", encoding="utf-8") as f:
                 json.dump(n, f, ensure_ascii=False, indent=2)
-            os.chmod(bak, 0o600)
         except Exception as e:
             log(f"[!] Ошибка создания бэкапа Vector: {e}")
 
@@ -89,42 +88,102 @@ def sync_boxing():
             log(f"[!] Ошибка чтения локальной базы Boxing: {e}")
 
     # 2. PULL из облака
-    pull_url = f"{BOXING_URL}/api/sync_db?secret={urllib.parse.quote(BOXING_SECRET)}"
+    pull_url = f"{BOXING_URL}/api/sync_db"
     cloud_db = None
-    try:
-        req = urllib.request.Request(pull_url, headers={"User-Agent": "AutoSync3H/2.0", "X-Sync-Secret": BOXING_SECRET})
-        with urllib.request.urlopen(req, context=ctx, timeout=40) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-            if res.get("ok"):
-                cloud_db = res.get("data", {})
-    except Exception as e:
-        log(f"[!] [BOXING LAB] Облачный сервер не ответил на PULL ({e}), сохраняем локальную базу.")
+    for attempt in range(1, 3):
+        try:
+            req = urllib.request.Request(pull_url, headers={"User-Agent": "AutoSync3H/2.0", "X-Sync-Secret": BOXING_SECRET})
+            with urllib.request.urlopen(req, context=ctx, timeout=50) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+                if res.get("ok"):
+                    cloud_db = res.get("data", {})
+                    break
+        except Exception as e:
+            if attempt == 1:
+                log(f"[!] [BOXING LAB] Попытка 1: {e}. Ожидание пробуждения Render (3с)...")
+                time.sleep(3)
+            else:
+                log(f"[!] [BOXING LAB] Облачный сервер не ответил на PULL ({e}), сохраняем локальную базу.")
 
-    # 3. MERGE: Аккуратное объединение без потерь
+    TOMBSTONE_ATHLETE_IDS = {"8261683660", "new_fighter_01", "1791542342", "1791562277"}
+
+    # 3. MERGE: Аккуратное объединение без потерь с защитой от фантомных записей
     merged_db = dict(local_db)
+    tombstones = set(local_db.get("deleted_athletes", []))
     if cloud_db and isinstance(cloud_db, dict):
-        merged_athletes = merged_db.get("athletes", {})
+        tombstones |= set(cloud_db.get("deleted_athletes", []))
+    tombstones |= TOMBSTONE_ATHLETE_IDS
+
+    merged_athletes = merged_db.get("athletes", {})
+    # Очистка локальных записей от удаленных бойцов и фантомов
+    for aid in list(merged_athletes.keys()):
+        ath = merged_athletes.get(aid, {})
+        if aid in tombstones or ath.get("name") == "Новый боец":
+            del merged_athletes[aid]
+            tombstones.add(aid)
+
+    if cloud_db and isinstance(cloud_db, dict):
         cloud_athletes = cloud_db.get("athletes", {})
 
         for ath_id, c_info in cloud_athletes.items():
+            if not isinstance(c_info, dict):
+                continue
+            # Игнорируем бойцов из черного списка tombstones и безымянных заглушек
+            if ath_id in tombstones or c_info.get("name") == "Новый боец":
+                tombstones.add(ath_id)
+                continue
+
             if ath_id not in merged_athletes:
                 merged_athletes[ath_id] = c_info
             else:
                 l_info = merged_athletes[ath_id]
                 l_hist = l_info.get("history", [])
                 c_hist = c_info.get("history", [])
+                seen_dates = {h.get("date") for h in l_hist if h.get("date")}
                 seen_ts = {h.get("timestamp") for h in l_hist if h.get("timestamp")}
                 for ch in c_hist:
-                    if ch.get("timestamp") not in seen_ts:
+                    ch_d = ch.get("date")
+                    ch_ts = ch.get("timestamp")
+                    if ch_d not in seen_dates and ch_ts not in seen_ts:
                         l_hist.append(ch)
-                        seen_ts.add(ch.get("timestamp"))
-                l_hist.sort(key=lambda x: str(x.get("timestamp", "")))
+                        if ch_d:
+                            seen_dates.add(ch_d)
+                        if ch_ts:
+                            seen_ts.add(ch_ts)
+                l_hist.sort(key=lambda x: (x.get("date", ""), x.get("timestamp", 0)))
                 merged_athletes[ath_id]["history"] = l_hist
 
                 if c_info.get("custom_pharma_schedule") and not l_info.get("custom_pharma_schedule"):
                     merged_athletes[ath_id]["custom_pharma_schedule"] = c_info["custom_pharma_schedule"]
 
-        merged_db["athletes"] = merged_athletes
+                # Безопасное обновление полей профиля спортсмена
+                profile_fields = [
+                    "name", "weight_kg", "age", "level", "rank", "stance",
+                    "height_cm", "reach_cm", "target_weight_kg",
+                    "days_since_knockdown", "injury_notes", "trainings_per_week",
+                    "sparrings_per_week", "current_cycle", "birth_year",
+                    "telegram_id", "pharma_history", "pharma_reminders_enabled",
+                    "personal_bests", "baselines", "notes", "category"
+                ]
+                for pf in profile_fields:
+                    if pf in c_info:
+                        c_val = c_info[pf]
+                        if ath_id == "1052711531" and pf in ("name", "level"):
+                            continue  # Защита канонических данных Антона Пашкова
+                        if pf == "name":
+                            if c_val and c_val != "Новый боец":
+                                merged_athletes[ath_id]["name"] = c_val
+                        elif c_val is not None and c_val != "":
+                            merged_athletes[ath_id][pf] = c_val
+
+    # Каноническая фиксация профиля Пашкова Антона (1052711531)
+    if "1052711531" in merged_athletes:
+        merged_athletes["1052711531"]["name"] = "Пашков Антон"
+        merged_athletes["1052711531"]["level"] = "1-й разряд"
+        merged_athletes["1052711531"]["weight_kg"] = 90.0
+
+    merged_db["athletes"] = merged_athletes
+    merged_db["deleted_athletes"] = sorted(list(tombstones))
 
     # 4. Сохранение объединенной базы локально
     try:
@@ -132,27 +191,52 @@ def sync_boxing():
         with open(BOXING_DB_LOCAL, "w", encoding="utf-8") as f:
             json.dump(merged_db, f, ensure_ascii=False, indent=2)
         os.chmod(BOXING_DB_LOCAL, 0o600)
+
+        # Зеркалирование в каталог Спорт
+        sport_db_mirror = os.path.join(PROJECT_ROOT, "Спорт", "2_Силовой_и_Кондиционный_Тренинг_СФП", "athletes_db.json")
+        if os.path.exists(os.path.dirname(sport_db_mirror)):
+            with open(sport_db_mirror, "w", encoding="utf-8") as sf:
+                json.dump(merged_db, sf, ensure_ascii=False, indent=2)
+            os.chmod(sport_db_mirror, 0o600)
+
+        # Зеркалирование в каталог boxing-deploy
+        deploy_db_mirror = os.path.join(PROJECT_ROOT, "boxing-deploy", "athletes_db.json")
+        if os.path.exists(os.path.dirname(deploy_db_mirror)):
+            with open(deploy_db_mirror, "w", encoding="utf-8") as df:
+                json.dump(merged_db, df, ensure_ascii=False, indent=2)
+            os.chmod(deploy_db_mirror, 0o600)
+            deploy_data_dir = os.path.join(PROJECT_ROOT, "boxing-deploy", "data")
+            if os.path.exists(deploy_data_dir):
+                deploy_data_db = os.path.join(deploy_data_dir, "athletes_db.json")
+                with open(deploy_data_db, "w", encoding="utf-8") as ddf:
+                    json.dump(merged_db, ddf, ensure_ascii=False, indent=2)
+                os.chmod(deploy_data_db, 0o600)
     except Exception as e:
         log(f"[X] [BOXING LAB] Ошибка локальной записи базы: {e}")
         return False
 
     # 5. PUSH объединенной базы обратно в облако
-    try:
-        post_data = json.dumps({"data": merged_db}).encode("utf-8")
-        push_req = urllib.request.Request(
-            pull_url,
-            data=post_data,
-            headers={"Content-Type": "application/json", "User-Agent": "AutoSync3H/2.0", "X-Sync-Secret": BOXING_SECRET}
-        )
-        with urllib.request.urlopen(push_req, context=ctx, timeout=40) as push_resp:
-            p_res = json.loads(push_resp.read().decode("utf-8"))
-            if p_res.get("ok"):
-                ath_count = len(merged_db.get("athletes", {}))
-                log(f"[BOXING] [BOXING LAB] Двусторонняя синхронизация успешна! В базе: {ath_count} спортсменов.")
+    post_data = json.dumps({"data": merged_db}).encode("utf-8")
+    push_req = urllib.request.Request(
+        pull_url,
+        data=post_data,
+        headers={"Content-Type": "application/json", "User-Agent": "AutoSync3H/2.0", "X-Sync-Secret": BOXING_SECRET}
+    )
+    for attempt in range(1, 3):
+        try:
+            with urllib.request.urlopen(push_req, context=ctx, timeout=50) as push_resp:
+                p_res = json.loads(push_resp.read().decode("utf-8"))
+                if p_res.get("ok"):
+                    ath_count = len(merged_db.get("athletes", {}))
+                    log(f"[BOXING] [BOXING LAB] Двусторонняя синхронизация успешна! В базе: {ath_count} спортсменов.")
+                    return True
+        except Exception as e:
+            if attempt == 1:
+                log(f"[!] [BOXING LAB] PUSH попытка 1: {e}. Повтор через 3с...")
+                time.sleep(3)
+            else:
+                log(f"[!] [BOXING LAB] Локально сохранено, но ошибка PUSH в облако: {e}")
                 return True
-    except Exception as e:
-        log(f"[!] [BOXING LAB] Локально сохранено, но ошибка PUSH в облако: {e}")
-        return True
 
     return True
 
@@ -169,27 +253,42 @@ def sync_vector():
             log(f"[!] Ошибка чтения локальных заметок Вектора: {e}")
 
     # 2. PULL из облака
-    pull_url = f"{VECTOR_URL}/api/sync_notes?secret={urllib.parse.quote(VECTOR_SECRET)}"
+    pull_url = f"{VECTOR_URL}/api/sync_notes"
     cloud_notes = None
-    try:
-        req = urllib.request.Request(pull_url, headers={"User-Agent": "AutoSync3H/2.0", "X-Sync-Secret": VECTOR_SECRET})
-        # Увеличенный таймаут 50с на случай холодного старта спящего контейнера Render
-        with urllib.request.urlopen(req, context=ctx, timeout=50) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-            if res.get("ok"):
-                cloud_notes = res.get("notes", [])
-    except Exception as e:
-        log(f"[!] [VECTOR BOT] Облачный сервер не ответил на PULL ({e}), сохраняем локальные заметки.")
+    for attempt in range(1, 3):
+        try:
+            req = urllib.request.Request(pull_url, headers={"User-Agent": "AutoSync3H/2.0", "X-Sync-Secret": VECTOR_SECRET})
+            with urllib.request.urlopen(req, context=ctx, timeout=50) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+                if res.get("ok"):
+                    cloud_notes = res.get("notes", [])
+                    break
+        except Exception as e:
+            if attempt == 1:
+                log(f"[!] [VECTOR BOT] Попытка 1: {e}. Ожидание пробуждения Render (3с)...")
+                time.sleep(3)
+            else:
+                log(f"[!] [VECTOR BOT] Облачный сервер не ответил на PULL ({e}), сохраняем локальные заметки.")
 
-    # 3. MERGE заметок без потерь
+    # 3. MERGE заметок без потерь с детерминированным хешированием
+    def _deterministic_nid(item):
+        nid = str(item.get("id", "")).strip()
+        if nid:
+            return nid
+        nts = str(item.get("timestamp", "")).strip()
+        if nts:
+            return nts
+        text = str(item.get("text", "")).strip()
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
     notes_by_id = {}
     for n in local_notes:
-        nid = str(n.get("id", "")) or str(n.get("timestamp", "")) or str(hash(n.get("text", "")))
+        nid = _deterministic_nid(n)
         notes_by_id[nid] = n
 
     if cloud_notes and isinstance(cloud_notes, list):
         for cn in cloud_notes:
-            cid = str(cn.get("id", "")) or str(cn.get("timestamp", "")) or str(hash(cn.get("text", "")))
+            cid = _deterministic_nid(cn)
             if cid not in notes_by_id:
                 notes_by_id[cid] = cn
             else:
@@ -204,31 +303,43 @@ def sync_vector():
     except Exception:
         pass
 
-    # 4. Сохранение объединенных заметок локально
+    # 4. Сохранение объединенных заметок локально и зеркалирование
     try:
         with open(VECTOR_NOTES_LOCAL, "w", encoding="utf-8") as f:
             json.dump(merged_notes, f, ensure_ascii=False, indent=2)
         os.chmod(VECTOR_NOTES_LOCAL, 0o600)
+
+        # Зеркалирование в каталог vector-cloud-runtime
+        vec_runtime_notes = os.path.join(PROJECT_ROOT, "vector-cloud-runtime", "notes.json")
+        if os.path.exists(os.path.dirname(vec_runtime_notes)):
+            with open(vec_runtime_notes, "w", encoding="utf-8") as vf:
+                json.dump(merged_notes, vf, ensure_ascii=False, indent=2)
+            os.chmod(vec_runtime_notes, 0o600)
     except Exception as e:
         log(f"[X] [VECTOR BOT] Ошибка локальной записи заметок: {e}")
         return False
 
     # 5. PUSH объединенных заметок обратно в облако
-    try:
-        post_data = json.dumps({"notes": merged_notes}).encode("utf-8")
-        push_req = urllib.request.Request(
-            pull_url,
-            data=post_data,
-            headers={"Content-Type": "application/json", "User-Agent": "AutoSync3H/2.0", "X-Sync-Secret": VECTOR_SECRET}
-        )
-        with urllib.request.urlopen(push_req, context=ctx, timeout=50) as push_resp:
-            p_res = json.loads(push_resp.read().decode("utf-8"))
-            if p_res.get("ok"):
-                log(f"[VECTOR] [VECTOR BOT] Двусторонняя синхронизация успешна! В базе: {len(merged_notes)} заметок.")
+    post_data = json.dumps({"notes": merged_notes}).encode("utf-8")
+    push_req = urllib.request.Request(
+        pull_url,
+        data=post_data,
+        headers={"Content-Type": "application/json", "User-Agent": "AutoSync3H/2.0", "X-Sync-Secret": VECTOR_SECRET}
+    )
+    for attempt in range(1, 3):
+        try:
+            with urllib.request.urlopen(push_req, context=ctx, timeout=50) as push_resp:
+                p_res = json.loads(push_resp.read().decode("utf-8"))
+                if p_res.get("ok"):
+                    log(f"[VECTOR] [VECTOR BOT] Двусторонняя синхронизация успешна! В базе: {len(merged_notes)} заметок.")
+                    return True
+        except Exception as e:
+            if attempt == 1:
+                log(f"[!] [VECTOR BOT] PUSH попытка 1: {e}. Повтор через 3с...")
+                time.sleep(3)
+            else:
+                log(f"[!] [VECTOR BOT] Локально сохранено, но ошибка PUSH в облако: {e}")
                 return True
-    except Exception as e:
-        log(f"[!] [VECTOR BOT] Локально сохранено, но ошибка PUSH в облако: {e}")
-        return True
 
     return True
 

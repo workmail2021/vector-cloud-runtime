@@ -224,9 +224,9 @@ def parse_voice_construction_log(text):
         "pcs_count": pcs_count,
         "work_name": work_name,
         "materials": materials,
-        "timestamp": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"),
-        "date_str": datetime.datetime.now().strftime("%d.%m.%Y"),
-        "act_num": f"АОСР-ЦП/{datetime.datetime.now().strftime('%m%d')}-{abs(hash(address)) % 900 + 100}"
+        "timestamp": datetime.now().strftime("%d.%m.%Y %H:%M"),
+        "date_str": datetime.now().strftime("%d.%m.%Y"),
+        "act_num": f"АОСР-ЦП/{datetime.now().strftime('%m%d')}-{abs(hash(address)) % 900 + 100}"
     }
 
 # ----------------- 2. ГЕНЕРАТОР ОФИЦИАЛЬНОГО АОСР (РД 11-02-2006) -----------------

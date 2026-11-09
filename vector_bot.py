@@ -32,8 +32,12 @@ from urllib3.util.retry import Retry
 # Ротируемые логи (5МБ x 3 файла -> vector_bot.log)
 # ═══════════════════════════════════════════════════════════════════
 _LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vector_bot.log")
-_log_handler = logging.handlers.RotatingFileHandler(_LOG_PATH, maxBytes=5*1024*1024, backupCount=3, encoding="utf-8")
+try:
+    _log_handler = logging.handlers.RotatingFileHandler(_LOG_PATH, maxBytes=5*1024*1024, backupCount=3, encoding="utf-8")
+except OSError:
+    _log_handler = logging.StreamHandler()
 _log_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Token Masking Filter: скрывает Bot API Token в логах (CWE-312)

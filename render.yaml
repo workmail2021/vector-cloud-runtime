@@ -13,3 +13,7 @@ services:
         sync: false
       - key: TELEGRAM_CHAT_ID
         sync: false
+      - key: VECTOR_SYNC_SECRET
+        sync: false
+      - key: REDIS_URL
+        sync: false
