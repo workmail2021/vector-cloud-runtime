@@ -1,0 +1,1342 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>ВЕКТОР // Ежедневник</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #000000;
+      --card: #0D0D11;
+      --elevated: #15151C;
+      --border: #24242D;
+      --text: #F5F6FA;
+      --muted: #8A8E99;
+      --train: #FF2A55;
+      --train-bg: rgba(255, 42, 85, 0.14);
+      --event: #00F0FF;
+      --event-bg: rgba(0, 240, 255, 0.12);
+      --done: #00E676;
+      --done-bg: rgba(0, 230, 118, 0.14);
+      --warn: #FFD600;
+      --warn-bg: rgba(255, 214, 0, 0.12);
+      --radius: 14px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif;
+    }
+
+    html, body {
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      font-variant-numeric: tabular-nums;
+      overscroll-behavior-y: contain;
+    }
+
+    .app {
+      max-width: 540px;
+      margin: 0 auto;
+      padding: 12px 14px calc(86px + env(safe-area-inset-bottom, 0px));
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .brand-title {
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      color: var(--text);
+    }
+
+    .brand-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .btn-primary {
+      background: var(--text);
+      color: #000000;
+      border: none;
+      border-radius: 12px;
+      padding: 11px 16px;
+      font-size: 13px;
+      font-weight: 800;
+      cursor: pointer;
+      white-space: nowrap;
+      user-select: none;
+    }
+
+    .btn-primary:active { transform: scale(0.97); }
+
+    .filter-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      align-items: center;
+    }
+
+    .pill {
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 8px 14px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .pill.active {
+      background: var(--elevated);
+      color: var(--text);
+      border-color: var(--text);
+    }
+
+    .pill.active[data-kind="training"] {
+      background: var(--train-bg);
+      color: var(--train);
+      border-color: var(--train);
+    }
+
+    .pill.active[data-kind="event"] {
+      background: var(--event-bg);
+      color: var(--event);
+      border-color: var(--event);
+    }
+
+    .week-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px;
+      margin-bottom: 14px;
+    }
+
+    .week-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      gap: 6px;
+    }
+
+    .week-nav-label {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .btn-ghost {
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .btn-ghost:active { opacity: 0.75; }
+
+    .week-strip {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 5px;
+    }
+
+    .day-cell {
+      background: var(--elevated);
+      border: 1px solid transparent;
+      border-radius: 11px;
+      padding: 8px 2px 7px;
+      text-align: center;
+      cursor: pointer;
+      user-select: none;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .day-cell.today {
+      border-color: rgba(255, 255, 255, 0.25);
+    }
+
+    .day-cell.selected {
+      background: #1C1D26;
+      border-color: var(--text);
+    }
+
+    .day-wd {
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+    }
+
+    .day-num {
+      font-size: 14px;
+      font-weight: 800;
+      color: var(--text);
+    }
+
+    .day-dots {
+      display: flex;
+      gap: 3px;
+      height: 6px;
+      align-items: center;
+    }
+
+    .dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+    }
+
+    .dot.train { background: var(--train); }
+    .dot.event { background: var(--event); }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      gap: 8px;
+    }
+
+    .section-title {
+      font-size: 15px;
+      font-weight: 800;
+      color: var(--text);
+    }
+
+    .stats-badges {
+      display: flex;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .badge {
+      padding: 4px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+    }
+
+    .badge.train { color: var(--train); border-color: rgba(255, 42, 85, 0.4); }
+    .badge.event { color: var(--event); border-color: rgba(0, 240, 255, 0.4); }
+
+    .timeline {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .entry-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--event);
+      border-radius: var(--radius);
+      padding: 12px;
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      cursor: pointer;
+    }
+
+    .entry-card.training { border-left-color: var(--train); }
+    .entry-card.done { opacity: 0.62; border-left-color: var(--done); }
+
+    .check-btn {
+      width: 28px;
+      height: 28px;
+      min-width: 28px;
+      border-radius: 8px;
+      border: 2px solid var(--border);
+      background: var(--elevated);
+      color: var(--done);
+      font-size: 15px;
+      font-weight: 900;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      margin-top: 2px;
+    }
+
+    .entry-card.done .check-btn {
+      background: var(--done-bg);
+      border-color: var(--done);
+    }
+
+    .entry-main { flex: 1; min-width: 0; }
+
+    .entry-top {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 4px;
+    }
+
+    .entry-time {
+      font-size: 13px;
+      font-weight: 800;
+      color: var(--text);
+    }
+
+    .tag {
+      font-size: 10px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 6px;
+      letter-spacing: 0.04em;
+    }
+
+    .tag.training { background: var(--train-bg); color: var(--train); }
+    .tag.event { background: var(--event-bg); color: var(--event); }
+
+    .entry-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+      word-break: break-word;
+    }
+
+    .entry-card.done .entry-title {
+      text-decoration: line-through;
+      color: var(--muted);
+    }
+
+    .entry-notes {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 4px;
+      word-break: break-word;
+    }
+
+    .free-gap {
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    .free-gap:active { background: var(--elevated); }
+    .free-gap-cta { color: var(--text); font-weight: 700; }
+
+    .empty-box {
+      background: var(--card);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+      padding: 26px 16px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .week-day-group {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+      margin-bottom: 8px;
+    }
+
+    .week-day-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      cursor: pointer;
+    }
+
+    .week-day-title { font-size: 13px; font-weight: 800; }
+    .week-mini-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 0;
+      border-top: 1px solid rgba(255, 255, 255, 0.05);
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    .bottom-nav {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background: rgba(13, 13, 17, 0.96);
+      backdrop-filter: blur(12px);
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: center;
+      padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+      z-index: 20;
+    }
+
+    .bottom-nav-inner {
+      width: 100%;
+      max-width: 540px;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .nav-btn {
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 12px;
+      padding: 11px 6px;
+      font-size: 12px;
+      font-weight: 800;
+      cursor: pointer;
+      text-align: center;
+    }
+
+    .nav-btn.active {
+      background: var(--text);
+      color: #000000;
+      border-color: var(--text);
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.78);
+      display: none;
+      align-items: flex-end;
+      justify-content: center;
+      z-index: 50;
+    }
+
+    .modal-backdrop.open { display: flex; }
+
+    .modal-sheet {
+      width: 100%;
+      max-width: 540px;
+      background: #0E0E13;
+      border-top: 1px solid var(--border);
+      border-radius: 20px 20px 0 0;
+      padding: 16px 16px calc(22px + env(safe-area-inset-bottom, 0px));
+      max-height: 92vh;
+      overflow-y: auto;
+    }
+
+    .modal-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+
+    .modal-title { font-size: 16px; font-weight: 800; }
+
+    .close-btn {
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      color: var(--text);
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      font-size: 16px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    .seg-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .seg-btn {
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 12px;
+      padding: 12px 8px;
+      font-size: 13px;
+      font-weight: 800;
+      cursor: pointer;
+      text-align: center;
+    }
+
+    .seg-btn.active[data-val="training"] {
+      background: var(--train-bg);
+      color: var(--train);
+      border-color: var(--train);
+    }
+
+    .seg-btn.active[data-val="event"] {
+      background: var(--event-bg);
+      color: var(--event);
+      border-color: var(--event);
+    }
+
+    .field-label {
+      display: block;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-bottom: 6px;
+    }
+
+    .input-ctrl {
+      width: 100%;
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 12px;
+      padding: 12px;
+      font-size: 14px;
+      margin-bottom: 10px;
+      outline: none;
+    }
+
+    .input-ctrl:focus { border-color: var(--text); }
+
+    .chips-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+
+    .chip {
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 9px;
+      padding: 7px 11px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .chip.active {
+      background: var(--text);
+      color: #000000;
+      border-color: var(--text);
+    }
+
+    .two-cols {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .conflict-box {
+      background: var(--warn-bg);
+      border: 1px solid var(--warn);
+      border-radius: 12px;
+      padding: 11px 12px;
+      margin-bottom: 12px;
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    .conflict-head {
+      font-weight: 800;
+      color: var(--warn);
+      margin-bottom: 4px;
+    }
+
+    .alert-banner {
+      background: rgba(255, 42, 85, 0.14);
+      border: 1px solid var(--train);
+      color: var(--text);
+      border-radius: 12px;
+      padding: 12px;
+      margin-bottom: 12px;
+      font-size: 13px;
+      display: none;
+    }
+
+    .modal-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 6px;
+    }
+
+    .btn-save {
+      width: 100%;
+      background: var(--text);
+      color: #000000;
+      border: none;
+      border-radius: 12px;
+      padding: 14px;
+      font-size: 14px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    .btn-danger {
+      width: 100%;
+      background: var(--train-bg);
+      color: var(--train);
+      border: 1px solid rgba(255, 42, 85, 0.45);
+      border-radius: 12px;
+      padding: 12px;
+      font-size: 13px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="header">
+      <div>
+        <div class="brand-title">ВЕКТОР // ЕЖЕДНЕВНИК</div>
+        <div class="brand-sub" id="status-line">Загрузка расписания...</div>
+      </div>
+      <button type="button" class="btn-primary" id="btn-open-add">+ ДОБАВИТЬ</button>
+    </div>
+
+    <div class="alert-banner" id="error-banner"></div>
+
+    <div class="filter-row">
+      <button type="button" class="pill active" data-kind="all">Все</button>
+      <button type="button" class="pill" data-kind="training">Тренировки</button>
+      <button type="button" class="pill" data-kind="event">Дела</button>
+    </div>
+
+    <div class="week-box">
+      <div class="week-nav">
+        <button type="button" class="btn-ghost" id="btn-prev-week">&lt; Неделя</button>
+        <button type="button" class="btn-ghost" id="btn-today">Сегодня</button>
+        <button type="button" class="btn-ghost" id="btn-next-week">Неделя &gt;</button>
+      </div>
+      <div class="week-strip" id="week-strip"></div>
+    </div>
+
+    <div id="view-container"></div>
+  </div>
+
+  <div class="bottom-nav">
+    <div class="bottom-nav-inner">
+      <button type="button" class="nav-btn active" data-tab="day">День</button>
+      <button type="button" class="nav-btn" data-tab="week">Неделя</button>
+      <button type="button" class="nav-btn" data-tab="upcoming">Все дела</button>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="entry-modal">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <div class="modal-title" id="modal-title">Новая запись</div>
+        <button type="button" class="close-btn" id="btn-close-modal">X</button>
+      </div>
+
+      <div class="seg-grid">
+        <button type="button" class="seg-btn active" data-val="training" id="seg-training">Плавающая тренировка</button>
+        <button type="button" class="seg-btn" data-val="event" id="seg-event">Дело / Встреча</button>
+      </div>
+
+      <label class="field-label" for="inp-title">Что запланировано</label>
+      <input type="text" class="input-ctrl" id="inp-title" maxlength="140" placeholder="Например: Персоналка с Давидом">
+
+      <div class="chips-row" id="quick-title-chips"></div>
+
+      <div class="chips-row">
+        <button type="button" class="chip" id="qdate-today">Сегодня</button>
+        <button type="button" class="chip" id="qdate-tomorrow">Завтра</button>
+        <button type="button" class="chip" id="qdate-after">Послезавтра</button>
+      </div>
+
+      <div class="two-cols">
+        <div>
+          <label class="field-label" for="inp-date">Дата</label>
+          <input type="date" class="input-ctrl" id="inp-date">
+        </div>
+        <div>
+          <label class="field-label" for="inp-time">Начало</label>
+          <input type="time" class="input-ctrl" id="inp-time">
+        </div>
+      </div>
+
+      <label class="field-label">Длительность</label>
+      <div class="chips-row" id="dur-chips">
+        <button type="button" class="chip" data-dur="30">30 мин</button>
+        <button type="button" class="chip" data-dur="45">45 мин</button>
+        <button type="button" class="chip active" data-dur="60">60 мин</button>
+        <button type="button" class="chip" data-dur="90">90 мин</button>
+        <button type="button" class="chip" data-dur="120">120 мин</button>
+        <button type="button" class="chip" data-dur="">Без длит.</button>
+      </div>
+
+      <label class="field-label" for="inp-notes">Заметка (необязательно)</label>
+      <input type="text" class="input-ctrl" id="inp-notes" maxlength="500" placeholder="Место, инвентарь, детали">
+
+      <div class="conflict-box" id="conflict-box" style="display:none;">
+        <div class="conflict-head">НАКЛАДКА ПО ВРЕМЕНИ</div>
+        <div id="conflict-list"></div>
+        <div style="margin-top:8px; display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn-ghost" id="btn-shift-slot" style="display:none;"></button>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" class="btn-save" id="btn-save-entry">Сохранить в расписание</button>
+        <button type="button" class="btn-save" id="btn-force-entry" style="display:none; background:#FFD600; color:#000000;">Сохранить всё равно (с накладкой)</button>
+        <button type="button" class="btn-danger" id="btn-delete-entry" style="display:none;">Удалить запись</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) {
+      try {
+        tg.ready();
+        tg.expand();
+        if (tg.setHeaderColor) tg.setHeaderColor('#000000');
+        if (tg.setBackgroundColor) tg.setBackgroundColor('#000000');
+      } catch (_) {}
+    }
+
+    const state = {
+      today: '',
+      selectedDate: '',
+      weekStart: '',
+      kindFilter: 'all',
+      activeTab: 'day',
+      showDoneUpcoming: false,
+      data: null,
+      editingId: null,
+      formKind: 'training',
+      formDuration: 60,
+      durationTouched: false,
+      suggestedShift: null,
+      hasConflict: false,
+    };
+
+    const MONTHS_GEN = ['', 'января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+    const QUICK_CHIPS = {
+      training: ['Персоналка', 'Спарринги', 'ОФП / СФП', 'Лапы'],
+      event: ['Встреча', 'Документы', 'Позвонить', 'Заехать']
+    };
+
+    function haptic(type) {
+      try {
+        if (tg && tg.HapticFeedback) {
+          if (type === 'success') tg.HapticFeedback.notificationOccurred('success');
+          else if (type === 'warn') tg.HapticFeedback.notificationOccurred('warning');
+          else tg.HapticFeedback.impactOccurred('light');
+        }
+      } catch (_) {}
+    }
+
+    function escHtml(str) {
+      return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function addDaysIso(iso, delta) {
+      const [y, m, d] = iso.split('-').map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, d + delta));
+      return dt.toISOString().slice(0, 10);
+    }
+
+    function formatTimeRange(item) {
+      if (!item.duration_min) return item.start_time;
+      const [hh, mm] = item.start_time.split(':').map(Number);
+      const tot = (hh * 60 + mm + Number(item.duration_min)) % 1440;
+      const eh = String(Math.floor(tot / 60)).padStart(2, '0');
+      const em = String(tot % 60).padStart(2, '0');
+      return `${item.start_time} - ${eh}:${em}`;
+    }
+
+    function formatMinsHuman(m) {
+      const h = Math.floor(m / 60);
+      const rem = m % 60;
+      if (h > 0 && rem > 0) return `${h} ч ${rem} м`;
+      if (h > 0) return `${h} ч`;
+      return `${rem} мин`;
+    }
+
+    function showError(msg) {
+      const el = document.getElementById('error-banner');
+      if (!msg) {
+        el.style.display = 'none';
+        el.textContent = '';
+        return;
+      }
+      el.textContent = msg;
+      el.style.display = 'block';
+    }
+
+    async function apiFetch(url, options = {}) {
+      const initData = tg && tg.initData ? tg.initData : '';
+      const headers = Object.assign({}, options.headers || {}, {
+        'X-Telegram-Init-Data': initData
+      });
+      if (options.body && !headers['Content-Type']) {
+        headers['Content-Type'] = 'application/json';
+      }
+      const resp = await fetch(url, Object.assign({}, options, { headers }));
+      const data = await resp.json().catch(() => ({ ok: false, error: 'bad_response' }));
+      return { status: resp.status, data };
+    }
+
+    async function loadDiary() {
+      showError('');
+      const params = new URLSearchParams();
+      if (state.selectedDate) params.set('date', state.selectedDate);
+      if (state.weekStart) params.set('week_start', state.weekStart);
+      params.set('kind', state.kindFilter);
+
+      const { status, data } = await apiFetch(`/api/diary?${params.toString()}`);
+      if (!data.ok) {
+        if (status === 401 || status === 403) {
+          showError('Доступ разрешен только владельцу из Telegram Mini App (@vsr_guard_bot).');
+        } else {
+          showError(`Ошибка загрузки расписания (${data.error || status}).`);
+        }
+        document.getElementById('status-line').textContent = 'Нет авторизации';
+        return;
+      }
+
+      state.today = data.today;
+      if (!state.selectedDate) state.selectedDate = data.day.date;
+      if (!state.weekStart) state.weekStart = data.week.week_start;
+      state.data = data;
+
+      const [yy, mm] = state.selectedDate.split('-').map(Number);
+      document.getElementById('status-line').textContent =
+        `Синхронизировано • ${MONTHS_GEN[mm] || ''} ${yy}`;
+
+      renderWeekStrip();
+      renderView();
+    }
+
+    function renderWeekStrip() {
+      const strip = document.getElementById('week-strip');
+      if (!state.data || !state.data.week) {
+        strip.innerHTML = '';
+        return;
+      }
+      strip.innerHTML = state.data.week.days.map(d => {
+        const isToday = d.date === state.today;
+        const isSel = d.date === state.selectedDate;
+        const cls = ['day-cell', isToday ? 'today' : '', isSel ? 'selected' : ''].filter(Boolean).join(' ');
+        const trainDot = d.training_count > 0 ? '<span class="dot train"></span>' : '';
+        const eventDot = d.event_count > 0 ? '<span class="dot event"></span>' : '';
+        return `
+          <button type="button" class="${cls}" data-date="${escHtml(d.date)}">
+            <span class="day-wd">${escHtml(d.weekday_short)}</span>
+            <span class="day-num">${escHtml(d.day_num)}</span>
+            <span class="day-dots">${trainDot}${eventDot}</span>
+          </button>
+        `;
+      }).join('');
+
+      strip.querySelectorAll('.day-cell').forEach(btn => {
+        btn.addEventListener('click', () => {
+          haptic('light');
+          state.selectedDate = btn.getAttribute('data-date');
+          state.activeTab = 'day';
+          updateNavTabs();
+          loadDiary();
+        });
+      });
+    }
+
+    function buildEntryCardHtml(item, showDate = false) {
+      const isTrain = item.kind === 'training';
+      const isDone = item.status === 'done';
+      const cls = ['entry-card', isTrain ? 'training' : 'event', isDone ? 'done' : ''].join(' ');
+      const tagText = isTrain ? 'ТРЕН' : 'ДЕЛО';
+      const timeStr = showDate
+        ? `${item.date.slice(8, 10)}.${item.date.slice(5, 7)} • ${formatTimeRange(item)}`
+        : formatTimeRange(item);
+      const notesHtml = item.notes ? `<div class="entry-notes">${escHtml(item.notes)}</div>` : '';
+      return `
+        <div class="${cls}" data-entry-id="${escHtml(item.id)}">
+          <button type="button" class="check-btn" data-toggle-id="${escHtml(item.id)}" aria-label="Отметить">${isDone ? '✓' : ''}</button>
+          <div class="entry-main">
+            <div class="entry-top">
+              <span class="entry-time">${escHtml(timeStr)}</span>
+              <span class="tag ${isTrain ? 'training' : 'event'}">${tagText}</span>
+            </div>
+            <div class="entry-title">${escHtml(item.title)}</div>
+            ${notesHtml}
+          </div>
+        </div>
+      `;
+    }
+
+    function bindEntryHandlers(container) {
+      container.querySelectorAll('[data-toggle-id]').forEach(btn => {
+        btn.addEventListener('click', async (ev) => {
+          ev.stopPropagation();
+          const id = btn.getAttribute('data-toggle-id');
+          haptic('success');
+          await apiFetch('/api/diary/update', {
+            method: 'POST',
+            body: JSON.stringify({ id, toggle_done: true })
+          });
+          loadDiary();
+        });
+      });
+
+      container.querySelectorAll('[data-entry-id]').forEach(card => {
+        card.addEventListener('click', () => {
+          const id = card.getAttribute('data-entry-id');
+          const allItems = [
+            ...(state.data?.day?.entries || []),
+            ...(state.data?.upcoming || []),
+          ];
+          const found = allItems.find(x => x.id === id);
+          if (found) openEditModal(found);
+        });
+      });
+    }
+
+    function renderDayView(container) {
+      const day = state.data.day;
+      const c = day.counts;
+      let html = `
+        <div class="section-head">
+          <div class="section-title">${escHtml(day.label)}</div>
+          <div class="stats-badges">
+            <span class="badge train">Трен: ${c.training}</span>
+            <span class="badge event">Дела: ${c.event}</span>
+          </div>
+        </div>
+        <div class="timeline">
+      `;
+
+      const entries = day.entries || [];
+      if (!entries.length) {
+        html += `<div class="empty-box">На этот день записей пока нет.<br>Нажмите <b>+ ДОБАВИТЬ</b> или займите окно ниже.</div>`;
+      } else {
+        entries.forEach(item => {
+          html += buildEntryCardHtml(item, false);
+        });
+      }
+
+      if (day.free_windows && day.free_windows.length) {
+        day.free_windows.forEach(w => {
+          html += `
+            <div class="free-gap" data-gap-start="${escHtml(w.start)}">
+              <span>Свободное окно: ${escHtml(w.start)} - ${escHtml(w.end)} (${escHtml(formatMinsHuman(w.minutes))})</span>
+              <span class="free-gap-cta">+ Занять</span>
+            </div>
+          `;
+        });
+      }
+
+      html += `</div>`;
+      container.innerHTML = html;
+      bindEntryHandlers(container);
+
+      container.querySelectorAll('[data-gap-start]').forEach(gap => {
+        gap.addEventListener('click', () => {
+          haptic('light');
+          openCreateModal({ date: day.date, start_time: gap.getAttribute('data-gap-start') });
+        });
+      });
+    }
+
+    function renderWeekView(container) {
+      const week = state.data.week;
+      let html = `<div class="section-head"><div class="section-title">Обзор недели</div></div>`;
+      week.days.forEach(d => {
+        html += `
+          <div class="week-day-group">
+            <div class="week-day-head" data-jump-date="${escHtml(d.date)}">
+              <span class="week-day-title">${escHtml(d.label)}${d.date === state.today ? ' (Сегодня)' : ''}</span>
+              <span style="font-size:11px; color:var(--muted);">Трен: ${d.training_count} • Дел: ${d.event_count}</span>
+            </div>
+        `;
+        if (!d.entries.length) {
+          html += `<div style="font-size:12px; color:var(--muted);">Записей нет</div>`;
+        } else {
+          d.entries.forEach(item => {
+            const isTrain = item.kind === 'training';
+            const mark = item.status === 'done' ? '✓' : (isTrain ? 'ТРЕН' : 'ДЕЛО');
+            html += `
+              <div class="week-mini-row" data-entry-id="${escHtml(item.id)}">
+                <span style="font-weight:800; min-width:96px;">${escHtml(formatTimeRange(item))}</span>
+                <span class="tag ${isTrain ? 'training' : 'event'}">${mark}</span>
+                <span style="${item.status === 'done' ? 'text-decoration:line-through; color:var(--muted);' : ''}">${escHtml(item.title)}</span>
+              </div>
+            `;
+          });
+        }
+        html += `</div>`;
+      });
+      container.innerHTML = html;
+
+      container.querySelectorAll('[data-jump-date]').forEach(hd => {
+        hd.addEventListener('click', () => {
+          state.selectedDate = hd.getAttribute('data-jump-date');
+          state.activeTab = 'day';
+          updateNavTabs();
+          loadDiary();
+        });
+      });
+      container.querySelectorAll('[data-entry-id]').forEach(row => {
+        row.addEventListener('click', () => {
+          const id = row.getAttribute('data-entry-id');
+          for (const d of week.days) {
+            const f = d.entries.find(x => x.id === id);
+            if (f) { openEditModal(f); break; }
+          }
+        });
+      });
+    }
+
+    function renderUpcomingView(container) {
+      const items = (state.data.upcoming || []).filter(i => state.showDoneUpcoming || i.status !== 'done');
+      let html = `
+        <div class="section-head">
+          <div class="section-title">Ближайшие дела и тренировки</div>
+          <button type="button" class="btn-ghost" id="btn-toggle-done">${state.showDoneUpcoming ? 'Скрыть готовые' : 'Показать готовые'}</button>
+        </div>
+        <div class="timeline">
+      `;
+      if (!items.length) {
+        html += `<div class="empty-box">Предстоящих записей нет.</div>`;
+      } else {
+        items.forEach(item => { html += buildEntryCardHtml(item, true); });
+      }
+      html += `</div>`;
+      container.innerHTML = html;
+      bindEntryHandlers(container);
+      document.getElementById('btn-toggle-done').addEventListener('click', () => {
+        state.showDoneUpcoming = !state.showDoneUpcoming;
+        renderUpcomingView(container);
+      });
+    }
+
+    function renderView() {
+      const container = document.getElementById('view-container');
+      if (!state.data) return;
+      if (state.activeTab === 'day') renderDayView(container);
+      else if (state.activeTab === 'week') renderWeekView(container);
+      else renderUpcomingView(container);
+    }
+
+    function updateNavTabs() {
+      document.querySelectorAll('.nav-btn').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-tab') === state.activeTab);
+      });
+    }
+
+    function renderQuickTitleChips() {
+      const box = document.getElementById('quick-title-chips');
+      const items = QUICK_CHIPS[state.formKind] || [];
+      box.innerHTML = items.map(t => `<button type="button" class="chip" data-qtitle="${escHtml(t)}">${escHtml(t)}</button>`).join('');
+      box.querySelectorAll('[data-qtitle]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.getElementById('inp-title').value = btn.getAttribute('data-qtitle');
+          haptic('light');
+        });
+      });
+    }
+
+    function syncFormKindButtons() {
+      document.getElementById('seg-training').classList.toggle('active', state.formKind === 'training');
+      document.getElementById('seg-event').classList.toggle('active', state.formKind === 'event');
+      renderQuickTitleChips();
+    }
+
+    function syncDurationChips() {
+      const valStr = state.formDuration == null ? '' : String(state.formDuration);
+      document.querySelectorAll('#dur-chips .chip').forEach(ch => {
+        ch.classList.toggle('active', ch.getAttribute('data-dur') === valStr);
+      });
+    }
+
+    async function checkConflictsLive() {
+      const date = document.getElementById('inp-date').value;
+      const start_time = document.getElementById('inp-time').value;
+      if (!date || !start_time) return;
+
+      const { data } = await apiFetch('/api/diary/check', {
+        method: 'POST',
+        body: JSON.stringify({
+          date,
+          start_time,
+          duration_min: state.formDuration,
+          exclude_id: state.editingId
+        })
+      });
+
+      const box = document.getElementById('conflict-box');
+      const list = document.getElementById('conflict-list');
+      const shiftBtn = document.getElementById('btn-shift-slot');
+      const forceBtn = document.getElementById('btn-force-entry');
+
+      if (data.ok && data.has_conflict) {
+        state.hasConflict = true;
+        state.suggestedShift = data.suggested_time;
+        list.innerHTML = data.conflicts.map(c =>
+          `<div>• ${escHtml(formatTimeRange(c))} [${c.kind === 'training' ? 'ТРЕН' : 'ДЕЛО'}] ${escHtml(c.title)}</div>`
+        ).join('');
+        if (data.suggested_time) {
+          shiftBtn.textContent = `Сдвинуть на ${data.suggested_time}`;
+          shiftBtn.style.display = 'inline-block';
+        } else {
+          shiftBtn.style.display = 'none';
+        }
+        box.style.display = 'block';
+        forceBtn.style.display = 'block';
+      } else {
+        state.hasConflict = false;
+        state.suggestedShift = null;
+        box.style.display = 'none';
+        forceBtn.style.display = 'none';
+      }
+    }
+
+    function openCreateModal(prefill = {}) {
+      state.editingId = null;
+      state.formKind = prefill.kind || 'training';
+      state.formDuration = prefill.duration_min !== undefined ? prefill.duration_min : (state.formKind === 'training' ? 60 : 30);
+      state.durationTouched = false;
+      document.getElementById('modal-title').textContent = 'Новая запись';
+      document.getElementById('inp-title').value = '';
+      document.getElementById('inp-date').value = prefill.date || state.selectedDate || state.today;
+      document.getElementById('inp-time').value = prefill.start_time || '18:00';
+      document.getElementById('inp-notes').value = '';
+      document.getElementById('btn-delete-entry').style.display = 'none';
+      syncFormKindButtons();
+      syncDurationChips();
+      document.getElementById('entry-modal').classList.add('open');
+      checkConflictsLive();
+    }
+
+    function openEditModal(item) {
+      state.editingId = item.id;
+      state.formKind = item.kind || 'event';
+      state.formDuration = item.duration_min;
+      state.durationTouched = true;
+      document.getElementById('modal-title').textContent = `Запись #${item.seq || ''}`;
+      document.getElementById('inp-title').value = item.title || '';
+      document.getElementById('inp-date').value = item.date;
+      document.getElementById('inp-time').value = item.start_time;
+      document.getElementById('inp-notes').value = item.notes || '';
+      document.getElementById('btn-delete-entry').style.display = 'block';
+      syncFormKindButtons();
+      syncDurationChips();
+      document.getElementById('entry-modal').classList.add('open');
+      checkConflictsLive();
+    }
+
+    function closeModal() {
+      document.getElementById('entry-modal').classList.remove('open');
+    }
+
+    async function submitEntry(force = false) {
+      const title = document.getElementById('inp-title').value.trim();
+      const date = document.getElementById('inp-date').value;
+      const start_time = document.getElementById('inp-time').value;
+      const notes = document.getElementById('inp-notes').value.trim();
+
+      if (!title) {
+        haptic('warn');
+        document.getElementById('inp-title').focus();
+        return;
+      }
+
+      const payload = {
+        kind: state.formKind,
+        title,
+        date,
+        start_time,
+        duration_min: state.formDuration,
+        notes,
+        force
+      };
+
+      const url = state.editingId ? '/api/diary/update' : '/api/diary';
+      if (state.editingId) payload.id = state.editingId;
+
+      const { status, data } = await apiFetch(url, {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+
+      if (status === 409 && data.error === 'time_conflict') {
+        haptic('warn');
+        await checkConflictsLive();
+        return;
+      }
+      if (!data.ok) {
+        showError(`Не удалось сохранить: ${data.message || data.error}`);
+        closeModal();
+        return;
+      }
+
+      haptic('success');
+      state.selectedDate = date;
+      state.weekStart = '';
+      closeModal();
+      loadDiary();
+    }
+
+    document.getElementById('btn-open-add').addEventListener('click', () => {
+      haptic('light');
+      openCreateModal({ kind: state.kindFilter === 'event' ? 'event' : 'training' });
+    });
+
+    document.getElementById('btn-close-modal').addEventListener('click', closeModal);
+    document.getElementById('entry-modal').addEventListener('click', (e) => {
+      if (e.target.id === 'entry-modal') closeModal();
+    });
+
+    document.querySelectorAll('.pill[data-kind]').forEach(p => {
+      p.addEventListener('click', () => {
+        haptic('light');
+        state.kindFilter = p.getAttribute('data-kind');
+        document.querySelectorAll('.pill[data-kind]').forEach(x => x.classList.toggle('active', x === p));
+        loadDiary();
+      });
+    });
+
+    document.querySelectorAll('.nav-btn').forEach(b => {
+      b.addEventListener('click', () => {
+        haptic('light');
+        state.activeTab = b.getAttribute('data-tab');
+        updateNavTabs();
+        renderView();
+      });
+    });
+
+    document.getElementById('btn-prev-week').addEventListener('click', () => {
+      haptic('light');
+      state.weekStart = addDaysIso(state.weekStart || state.today, -7);
+      state.selectedDate = state.weekStart;
+      loadDiary();
+    });
+
+    document.getElementById('btn-next-week').addEventListener('click', () => {
+      haptic('light');
+      state.weekStart = addDaysIso(state.weekStart || state.today, 7);
+      state.selectedDate = state.weekStart;
+      loadDiary();
+    });
+
+    document.getElementById('btn-today').addEventListener('click', () => {
+      haptic('light');
+      state.selectedDate = state.today || '';
+      state.weekStart = '';
+      loadDiary();
+    });
+
+    document.getElementById('seg-training').addEventListener('click', () => {
+      state.formKind = 'training';
+      if (!state.durationTouched) state.formDuration = 60;
+      syncFormKindButtons();
+      syncDurationChips();
+      checkConflictsLive();
+    });
+
+    document.getElementById('seg-event').addEventListener('click', () => {
+      state.formKind = 'event';
+      if (!state.durationTouched) state.formDuration = 30;
+      syncFormKindButtons();
+      syncDurationChips();
+      checkConflictsLive();
+    });
+
+    document.querySelectorAll('#dur-chips .chip').forEach(ch => {
+      ch.addEventListener('click', () => {
+        state.durationTouched = true;
+        const raw = ch.getAttribute('data-dur');
+        state.formDuration = raw === '' ? null : Number(raw);
+        syncDurationChips();
+        checkConflictsLive();
+      });
+    });
+
+    document.getElementById('qdate-today').addEventListener('click', () => {
+      if (state.today) {
+        document.getElementById('inp-date').value = state.today;
+        checkConflictsLive();
+      }
+    });
+    document.getElementById('qdate-tomorrow').addEventListener('click', () => {
+      if (state.today) {
+        document.getElementById('inp-date').value = addDaysIso(state.today, 1);
+        checkConflictsLive();
+      }
+    });
+    document.getElementById('qdate-after').addEventListener('click', () => {
+      if (state.today) {
+        document.getElementById('inp-date').value = addDaysIso(state.today, 2);
+        checkConflictsLive();
+      }
+    });
+
+    document.getElementById('inp-date').addEventListener('change', checkConflictsLive);
+    document.getElementById('inp-time').addEventListener('change', checkConflictsLive);
+
+    document.getElementById('btn-shift-slot').addEventListener('click', () => {
+      if (state.suggestedShift) {
+        document.getElementById('inp-time').value = state.suggestedShift;
+        haptic('light');
+        checkConflictsLive();
+      }
+    });
+
+    document.getElementById('btn-save-entry').addEventListener('click', () => submitEntry(false));
+    document.getElementById('btn-force-entry').addEventListener('click', () => submitEntry(true));
+
+    document.getElementById('btn-delete-entry').addEventListener('click', async () => {
+      if (!state.editingId) return;
+      const { data } = await apiFetch('/api/diary/delete', {
+        method: 'POST',
+        body: JSON.stringify({ id: state.editingId })
+      });
+      if (data.ok) {
+        haptic('success');
+        closeModal();
+        loadDiary();
+      }
+    });
+
+    loadDiary();
+  </script>
+</body>
+</html>

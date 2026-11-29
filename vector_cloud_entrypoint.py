@@ -22,6 +22,8 @@ from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 
+import diary_web_server
+
 PORT = int(os.environ.get("PORT", 8088))
 SYNC_SECRET = os.environ.get("VECTOR_SYNC_SECRET", "vec_sec_99a8b7c6d5e4f3a2b1029384756")
 MAX_PAYLOAD_SIZE = 1024 * 1024  # 1 МБ
@@ -41,6 +43,18 @@ if REDIS_URL:
                 with open(notes_f, "w", encoding="utf-8") as nf:
                     nf.write(saved_notes)
                 print(f"[+] [REDIS] Восстановлены заметки из Redis хранилища!")
+        # Авто-восстановление diary.json из Redis при холодном старте контейнера
+        diary_f = os.path.join(BASE_DIR, "diary.json")
+        if (not os.path.exists(diary_f) or os.path.getsize(diary_f) < 5):
+            saved_diary = REDIS_CLIENT.get("vector:diary")
+            if saved_diary:
+                with open(diary_f, "w", encoding="utf-8") as df:
+                    df.write(saved_diary)
+                try:
+                    os.chmod(diary_f, 0o600)
+                except OSError:
+                    pass
+                print("[+] [REDIS] Восстановлен ежедневник из Redis хранилища!")
     except Exception as re_err:
         print(f"[!] [REDIS ERROR] Не удалось подключиться к Redis: {re_err}")
 
@@ -116,7 +130,7 @@ class VectorCloudHandler(SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Sync-Secret")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Sync-Secret, X-Telegram-Init-Data")
         self._apply_security_headers()
         self.end_headers()
 
@@ -133,6 +147,16 @@ class VectorCloudHandler(SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
+
+        if diary_web_server.handle_diary_get(
+            self,
+            parsed,
+            diary_path=os.path.join(BASE_DIR, "diary.json"),
+            html_path=os.path.join(BASE_DIR, "diary_app.html"),
+            redis_client=REDIS_CLIENT,
+            fallback_sync_secret=SYNC_SECRET,
+        ):
+            return
 
         if path in ["/", "/api/status", "/api/health"]:
             return self._send_json({
@@ -168,6 +192,15 @@ class VectorCloudHandler(SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
+
+        if diary_web_server.handle_diary_post(
+            self,
+            parsed,
+            diary_path=os.path.join(BASE_DIR, "diary.json"),
+            redis_client=REDIS_CLIENT,
+            fallback_sync_secret=SYNC_SECRET,
+        ):
+            return
 
         if not self._check_rate_limit(is_sync=(path == "/api/sync_notes")):
             return

@@ -21,6 +21,8 @@ tasks.json
 vault.json
 config.json
 reminders.json
+diary.json
+backups/
 cloud_index.json
 cloud_categories.json
 cloud_channel.json
