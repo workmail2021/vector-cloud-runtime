@@ -875,7 +875,7 @@ def get_morning_briefing_card(user_name="Сергей"):
         else:
             today_reminders_lines.append("• <i>Запланированных напоминаний нет (свободный график)</i>")
     except Exception:
-        today_reminders_lines.append("• <i>Расписание в штатном режиме</i>")
+        today_reminders_lines.append("• <i>Напоминания в штатном режиме</i>")
 
     # 3. Задачи и прогресс
     tot_tasks = len(active_tasks)
