@@ -15,18 +15,31 @@ import time
 import re
 import html
 import datetime
+from json_store import read_json, atomic_write_json, locked, JsonStoreError
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 TASKS_JSON_PATH = os.path.join(PROJECT_ROOT, "tasks.json")
-EXPENSES_JSON_PATH = os.path.join(PROJECT_ROOT, "expenses.json")
 NOTES_JSON_PATH = os.path.join(PROJECT_ROOT, "notes.json")
 REMINDERS_JSON_PATH = os.path.join(PROJECT_ROOT, "reminders.json")
+DIARY_JSON_PATH = os.path.join(PROJECT_ROOT, "diary.json")
 
 # Совместимость с тестовыми наборами и внешними скриптами
 TASKS_PATH = TASKS_JSON_PATH
-EXPENSES_PATH = EXPENSES_JSON_PATH
 NOTES_PATH = NOTES_JSON_PATH
 REMINDERS_PATH = REMINDERS_JSON_PATH
+DIARY_PATH = DIARY_JSON_PATH
+
+def _resolve_diary_path():
+    default_p = os.path.join(PROJECT_ROOT, "diary.json")
+    try:
+        if os.path.abspath(DIARY_JSON_PATH) != os.path.abspath(default_p):
+            return DIARY_JSON_PATH
+        if os.path.abspath(DIARY_PATH) != os.path.abspath(default_p):
+            return DIARY_PATH
+        import diary_engine
+        return diary_engine.DIARY_FILE
+    except Exception:
+        return DIARY_JSON_PATH
 NOTES_DIR = os.path.join(PROJECT_ROOT, "База_Заметок")
 KNOWN_LOCATIONS = [
     "ДУБОВКА", "КОТОВО", "МИХАЙЛОВКА", "СЕРАФИМОВИЧ",
@@ -36,8 +49,7 @@ KNOWN_LOCATIONS = [
 def load_tasks():
     if os.path.exists(TASKS_JSON_PATH):
         try:
-            with open(TASKS_JSON_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
+            return read_json(TASKS_JSON_PATH, list)
         except Exception:
             pass
     default_tasks = [
@@ -52,59 +64,99 @@ def load_tasks():
 
 def save_tasks(tasks):
     try:
-        with open(TASKS_JSON_PATH, "w", encoding="utf-8") as f:
-            json.dump(tasks, f, ensure_ascii=False, indent=2)
+        with locked(TASKS_JSON_PATH):
+            atomic_write_json(TASKS_JSON_PATH, tasks)
     except Exception as e:
         print(f"Error saving tasks.json: {e}")
 
 def add_task(text, category="Общее", priority="medium", deadline=None):
-    tasks = load_tasks()
-    new_id = (max([t.get("id", 0) for t in tasks]) + 1) if tasks else 1
-    new_task = {
-        "id": new_id,
-        "text": text.strip(),
-        "category": category,
-        "priority": priority,
-        "status": "pending",
-        "deadline": deadline,
-        "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    }
-    tasks.insert(0, new_task)
-    save_tasks(tasks)
-    return new_task
+    with locked(TASKS_JSON_PATH):
+        tasks = load_tasks()
+        new_id = (max([t.get("id", 0) for t in tasks]) + 1) if tasks else 1
+        new_task = {
+            "id": new_id,
+            "text": text.strip(),
+            "category": category,
+            "priority": priority,
+            "status": "pending",
+            "deadline": deadline,
+            "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        }
+        tasks.insert(0, new_task)
+        save_tasks(tasks)
+        return new_task
 
 def toggle_task(task_id):
-    tasks = load_tasks()
-    for t in tasks:
-        if t.get("id") == task_id:
-            if t.get("status") in ["done", "completed"]:
-                t["status"] = "pending"
-                t.pop("completed_at", None)
-            else:
-                t["status"] = "done"
-                t["completed_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-            save_tasks(tasks)
-            return t
-    return None
+    with locked(TASKS_JSON_PATH):
+        tasks = load_tasks()
+        for t in tasks:
+            if t.get("id") == task_id:
+                if t.get("status") in ["done", "completed"]:
+                    t["status"] = "pending"
+                    t.pop("completed_at", None)
+                else:
+                    t["status"] = "done"
+                    t["completed_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+                save_tasks(tasks)
+                return t
+        return None
+
+def archive_task(task_id):
+    with locked(TASKS_JSON_PATH):
+        tasks = load_tasks()
+        for t in tasks:
+            if t.get("id") == task_id:
+                t["status"] = "archived"
+                t["archived"] = True
+                t["archived_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+                save_tasks(tasks)
+                return t
+        return None
+
+def toggle_or_archive_task(task_id):
+    """
+    1-Click Task Toggle:
+    - First click on pending task: mark done ('done')
+    - Second click on completed task: archive task ('archived')
+    """
+    with locked(TASKS_JSON_PATH):
+        tasks = load_tasks()
+        for t in tasks:
+            if t.get("id") == task_id:
+                if t.get("status") in ["done", "completed"]:
+                    t["status"] = "archived"
+                    t["archived"] = True
+                    t["archived_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+                    action = "archived"
+                else:
+                    t["status"] = "done"
+                    t["completed_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+                    action = "done"
+                save_tasks(tasks)
+                return t, action
+        return None, None
 
 def delete_task(task_id):
-    tasks = load_tasks()
-    orig_len = len(tasks)
-    tasks = [t for t in tasks if t.get("id") != task_id]
-    if len(tasks) != orig_len:
-        save_tasks(tasks)
-        return True
-    return False
+    with locked(TASKS_JSON_PATH):
+        tasks = load_tasks()
+        orig_len = len(tasks)
+        tasks = [t for t in tasks if t.get("id") != task_id]
+        if len(tasks) != orig_len:
+            save_tasks(tasks)
+            return True
+        return False
 
 def clear_completed_tasks():
-    tasks = load_tasks()
-    pending = [t for t in tasks if t.get("status") != "done"]
-    removed_count = len(tasks) - len(pending)
-    save_tasks(pending)
-    return removed_count
+    with locked(TASKS_JSON_PATH):
+        tasks = load_tasks()
+        pending = [t for t in tasks if t.get("status") not in ["done", "completed"]]
+        removed_count = len(tasks) - len(pending)
+        save_tasks(pending)
+        return removed_count
 
 def get_tasks_hud_text(filter_mode="all", page=1, page_size=6):
-    tasks = load_tasks()
+    all_raw = load_tasks()
+    tasks = [t for t in all_raw if not t.get("archived") and t.get("status") != "archived"]
     if filter_mode == "work":
         filtered = [t for t in tasks if "работ" in str(t.get("category", "")).lower()]
         title_tag = "РАБОТА"
@@ -118,7 +170,7 @@ def get_tasks_hud_text(filter_mode="all", page=1, page_size=6):
         filtered = [t for t in tasks if t.get("status") == "pending"]
         title_tag = "В РАБОТЕ"
     elif filter_mode == "done":
-        filtered = [t for t in tasks if t.get("status") == "done"]
+        filtered = [t for t in tasks if t.get("status") in ["done", "completed"]]
         title_tag = "ВЫПОЛНЕННЫЕ"
     else:
         filtered = tasks
@@ -163,7 +215,8 @@ def get_tasks_hud_text(filter_mode="all", page=1, page_size=6):
     return "\n".join(lines)
 
 def get_tasks_hud_markup(filter_mode="all", page=1, page_size=6):
-    tasks = load_tasks()
+    all_raw = load_tasks()
+    tasks = [t for t in all_raw if not t.get("archived") and t.get("status") != "archived"]
     if filter_mode == "work":
         filtered = [t for t in tasks if "работ" in str(t.get("category", "")).lower()]
     elif filter_mode == "sport":
@@ -197,7 +250,7 @@ def get_tasks_hud_markup(filter_mode="all", page=1, page_size=6):
         btn_title = f"{btn_icon} #{t_id} {short_txt}"
         row = [{"text": btn_title, "callback_data": f"task_toggle_{t_id}_{filter_mode}_{curr_page}"}]
         if is_done:
-            row.append({"text": "Удалить", "callback_data": f"task_del_{t_id}_{filter_mode}_{curr_page}"})
+            row.append({"text": "В архив", "callback_data": f"task_del_{t_id}_{filter_mode}_{curr_page}"})
         rows.append(row)
 
     if total_pages > 1:
@@ -294,6 +347,62 @@ def parse_executive_voice_summary(raw_text):
         "tasks": tasks_found
     }
 
+def extract_executive_voice_summary_ai(raw_text: str) -> dict:
+    clean_text = raw_text.strip()
+    # 1. Попытка экстракции через Gemini 3.8 Flash
+    try:
+        from chatgpt_engine import query_gemini_core
+        prompt = (
+            f"Проанализируй текст голосовой заметки:\n"
+            f"\"{clean_text}\"\n\n"
+            f"Сделай две вещи:\n"
+            f"1. Суть (строго одна лаконичная емкая строка без лишних вводных слов).\n"
+            f"2. Чек-лист конкретных поручений / задач (action items), если они есть в тексте.\n\n"
+            f"Ответь строго в формате JSON (без пояснений и markdown тегов):\n"
+            f"{{\n"
+            f'  "summary": "суть в 1 строку",\n'
+            f'  "category": "Спорт" | "Работа" | "Общее",\n'
+            f'  "tasks": [\n'
+            f'    {{"text": "краткий текст задачи", "priority": "high" или "medium"}}\n'
+            f"  ]\n"
+            f"}}"
+        )
+        resp = query_gemini_core(prompt, model_key="gemini-3.8-flash", timeout_sec=5)
+        if resp:
+            m = re.search(r'\{.*\}', resp, re.DOTALL)
+            raw_json = m.group(0) if m else re.sub(r'^```json\s*|^```\s*|```$', '', resp.strip(), flags=re.MULTILINE).strip()
+            data = json.loads(raw_json)
+            if "summary" in data:
+                tasks = []
+                for tk in data.get("tasks", []):
+                    if isinstance(tk, dict) and tk.get("text"):
+                        tasks.append({
+                            "text": str(tk["text"]).strip(),
+                            "priority": "high" if str(tk.get("priority", "")).lower() == "high" else "medium"
+                        })
+                category = data.get("category", "Общее")
+                if category not in ["Спорт", "Работа", "Общее"]:
+                    category = "Общее"
+                return {
+                    "raw_text": clean_text,
+                    "summary": str(data["summary"]).strip(),
+                    "category": category,
+                    "tasks": tasks,
+                    "source": "gemini"
+                }
+    except Exception:
+        pass
+
+    # 2. Детерминированный эвристический fallback
+    parsed = parse_executive_voice_summary(clean_text)
+    return {
+        "raw_text": clean_text,
+        "summary": parsed.get("summary", clean_text[:100]),
+        "category": parsed.get("category", "Общее"),
+        "tasks": parsed.get("tasks", []),
+        "source": "heuristic"
+    }
+
 def format_executive_summary_card(parsed):
     obj_str = f" • Объект: <b>{parsed['object']}</b>" if parsed.get('object') else ""
     cat_str = f"Категория: <b>{parsed['category']}</b>{obj_str}"
@@ -331,39 +440,9 @@ def format_executive_summary_card(parsed):
             {"text": "В Cloud storage", "callback_data": "exec_save_channel"}
         ]
     ]
-    if parsed.get('amounts'):
-        obj_target = parsed.get('object')
-        exp_btn_txt = f"В Расходы {obj_target} (КС-2)" if obj_target else "В Расходы (КС-2)"
-        keyboard.insert(1, [{"text": exp_btn_txt, "callback_data": "exec_save_expense"}])
-    
     keyboard.append([{"text": "Скопировать текст", "callback_data": "exec_copy_raw"}, {"text": "« В Главное Меню", "callback_data": "nav_main"}])
 
     return "\n".join(lines), {"inline_keyboard": keyboard}
-
-def generate_expenses_csv_export():
-    """ Формирует CSV с BOM для идеального открытия в Microsoft Excel """
-    import codecs
-    expenses = load_expenses()
-    export_path = f"/tmp/Выписка_Расходов_Вектор_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.csv"
-    
-    total_amount = sum(float(e.get("amount", 0)) for e in expenses)
-    
-    with open(export_path, "wb") as f:
-        f.write(codecs.BOM_UTF8)
-        header = "№;Дата;Объект;Категория;Сумма (₽);Описание\n"
-        f.write(header.encode("utf-8"))
-        for idx, e in enumerate(expenses, 1):
-            dt = e.get("date", "")
-            obj = str(e.get("object", "Общий")).replace(";", ",")
-            cat = str(e.get("category", "Строительство")).replace(";", ",")
-            amt = f"{float(e.get('amount', 0)):.2f}".replace(".", ",")
-            desc = str(e.get("description", "")).replace(";", ",").replace("\n", " ")
-            row = f"{idx};{dt};{obj};{cat};{amt};{desc}\n"
-            f.write(row.encode("utf-8"))
-        
-        f.write(f"\n;ИТОГО РАСХОДОВ;;;{total_amount:.2f};Записей: {len(expenses)}\n".encode("utf-8"))
-        
-    return export_path
 
 def generate_notes_txt_export():
     """ Формирует красивый текстовый архив всех заметок экосистемы """
@@ -401,57 +480,58 @@ def generate_notes_txt_export():
         
     return export_path
 
-def load_expenses():
-    if os.path.exists(EXPENSES_JSON_PATH):
-        try:
-            with open(EXPENSES_JSON_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return []
+EMOJI_HUD_PATTERN = re.compile(r"[\U00010000-\U0010ffff\u2600-\u27ff\u2b50\u203c\u2049]")
+ALLOWED_HUD_CHARS = {"✓", "✔", "•", "─", "═", "└", "│", "┌", "┐", "┘", "├", "┤", "┴", "┬", "┼", "░", "█"}
 
-def save_expense_entry(amount, description, obj_name=None, category="Строительство"):
-    expenses = load_expenses()
-    entry = {
-        "id": int(time.time() * 1000),
-        "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "amount": amount,
-        "description": description.strip(),
-        "object": obj_name or "Общий",
-        "category": category
-    }
-    expenses.insert(0, entry)
-    try:
-        with open(EXPENSES_JSON_PATH, "w", encoding="utf-8") as f:
-            json.dump(expenses, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"Error saving expenses.json: {e}")
-    return entry
+def sanitize_hud_text(text: str) -> str:
+    if not text:
+        return ""
+    clean = re.sub(r"<[^>]+>", "", str(text))
+    clean = "".join(c for c in clean if not (EMOJI_HUD_PATTERN.match(c) and c not in ALLOWED_HUD_CHARS))
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean
 
 def search_all_ecosystem(query_str):
     q = query_str.strip().lower()
     if not q or len(q) < 2:
-        return {"ok": False, "error": "Слишком короткий поисковый запрос"}
+        return {
+            "ok": False,
+            "error": "Слишком короткий поисковый запрос (минимум 2 символа).",
+            "notes": [],
+            "tasks": [],
+            "vault": [],
+            "diary": [],
+            "query": query_str,
+            "direct_answer": "Пожалуйста, укажите более подробный запрос для поиска (минимум 2 символа)."
+        }
 
     tokens = [t for t in re.split(r'[\s,._\-]+', q) if len(t) >= 2]
+    search_stop_words = {
+        "найди", "найти", "поиск", "поищи", "покажи", "где", "какой", "какая", "какие",
+        "заметка", "заметку", "заметки", "задачу", "задачи", "задача", "пароль", "пароли",
+        "что", "про", "по", "от", "для", "в", "на", "с", "со", "к", "о", "об", "решили", "было"
+    }
+    content_tokens = [tk for tk in tokens if tk not in search_stop_words]
+    effective_tokens = content_tokens if content_tokens else tokens
 
     results = {
         "notes": [],
         "tasks": [],
-        "expenses": [],
-        "query": query_str
+        "vault": [],
+        "diary": [],
+        "query": query_str,
+        "direct_answer": ""
     }
 
     # 1. Поиск по заметкам (JSON + Markdown файлы)
     seen_note_ids = set()
     if os.path.exists(NOTES_JSON_PATH):
         try:
-            with open(NOTES_JSON_PATH, "r", encoding="utf-8") as f:
-                notes = json.load(f)
+            notes = read_json(NOTES_JSON_PATH, list)
             for n in notes:
                 txt = str(n.get("text", "")).lower()
                 cat = str(n.get("category", "")).lower()
-                match = (q in txt or q in cat) or (tokens and all(tk in txt or tk in cat for tk in tokens))
+                match = (q in txt or q in cat) or (effective_tokens and all(tk in txt or tk in cat for tk in effective_tokens))
                 if match:
                     results["notes"].append(n)
                     seen_note_ids.add(n.get("id"))
@@ -463,67 +543,180 @@ def search_all_ecosystem(query_str):
     for t in tasks:
         txt = str(t.get("text", "")).lower()
         cat = str(t.get("category", "")).lower()
-        match = (q in txt or q in cat) or (tokens and all(tk in txt or tk in cat for tk in tokens))
+        match = (q in txt or q in cat) or (effective_tokens and all(tk in txt or tk in cat for tk in effective_tokens))
         if match:
             results["tasks"].append(t)
 
-    # 3. Поиск по расходам и объектам
-    expenses = load_expenses()
-    for e in expenses:
-        desc = str(e.get("description", "")).lower()
-        obj = str(e.get("object", "")).lower()
-        match = (q in desc or q in obj) or (tokens and all(tk in desc or tk in obj for tk in tokens))
-        if match:
-            results["expenses"].append(e)
+    # 3. Поиск по защищенному сейфу паролей (vault.json.enc)
+    try:
+        from vault_manager import get_vault_data
+        vault = get_vault_data()
+        if isinstance(vault, dict):
+            services = vault.get("services", vault)
+            is_pwd_q = any(w in q for w in ["парол", "логин", "аккаунт", "вход", "доступ", "где", "какой"])
+            stop_words = {"где", "пароль", "пароли", "от", "для", "к", "логин", "какой", "найди", "покажи", "что", "в", "на", "сейф"}
+            t_tokens = [tk for tk in tokens if tk not in stop_words]
 
+            synonyms = {
+                "почт": ["mail", "email", "inbox", "gmail", "internet"],
+                "мейл": ["mail", "email", "internet"],
+                "майл": ["mail", "email", "internet"],
+                "вк": ["vk", "vkontakte"],
+                "телег": ["tg", "telegram"],
+                "гит": ["git", "github", "gitlab"],
+                "банк": ["sber", "tinkoff", "vtb", "bank", "альфа"],
+                "госусл": ["gosuslugi"]
+            }
+            expanded_tokens = list(t_tokens)
+            for tt in t_tokens:
+                for syn_k, syn_vals in synonyms.items():
+                    if syn_k in tt:
+                        expanded_tokens.extend(syn_vals)
+
+            for s_name, cred in services.items():
+                if not isinstance(cred, dict) or cred.get("note") == "Удален":
+                    continue
+                s_low = str(s_name).lower()
+                l_low = str(cred.get("login", "")).lower()
+                matched = False
+                if expanded_tokens and any(tt in s_low or tt in l_low for tt in expanded_tokens):
+                    matched = True
+                elif s_low in q or (q in s_low and len(q) >= 3):
+                    matched = True
+                elif is_pwd_q and any(tk in s_low for tk in tokens if len(tk) >= 3 and tk not in stop_words):
+                    matched = True
+                elif is_pwd_q and len([k for k, v in services.items() if isinstance(v, dict) and v.get("note") != "Удален"]) == 1:
+                    matched = True
+
+                if matched:
+                    results["vault"].append({
+                        "service": s_name,
+                        "login": cred.get("login", ""),
+                        "password": cred.get("password", ""),
+                        "note": cred.get("note", "")
+                    })
+    except Exception:
+        pass
+
+    # 3b. Поиск по Ежедневнику (diary.json)
+    try:
+        import diary_engine
+        d_path = _resolve_diary_path()
+        if d_path and os.path.exists(d_path):
+            d_store = diary_engine.load_store(d_path)
+            for item in d_store.get("entries", []):
+                kind_lbl = "тренировка" if item.get("kind") == "training" else "дело"
+                hay = f"{item.get('title', '')} {item.get('notes', '')} {item.get('date', '')} {kind_lbl}".lower()
+                match = (q in hay) or (effective_tokens and all(tk in hay for tk in effective_tokens))
+                if match:
+                    results["diary"].append(item)
+            results["diary"].sort(key=lambda e: (e.get("date", ""), e.get("start_time", "00:00")))
+    except Exception:
+        pass
+
+    # 4. Формирование прямого лаконичного ответа (1-3 строки)
+    direct_answer = ""
+    # Попытка интеллектуального ответа через Gemini Flash только для естественных вопросительных запросов
+    is_natural_question = any(w in q for w in ["где", "какой", "какая", "какие", "что", "как", "почему", "когда", "вспомни", "?"])
+    if is_natural_question:
+        try:
+            from chatgpt_engine import query_gemini_core
+            ctx_parts = []
+            if results["vault"]:
+                for v in results["vault"][:2]:
+                    ctx_parts.append(f"Пароль от {v['service']}: логин {v['login']}, пароль {v['password']}")
+            if results["tasks"]:
+                for t in results["tasks"][:2]:
+                    ctx_parts.append(f"Задача #{t.get('id')} [{t.get('status')}]: {t.get('text', '')[:100]}")
+            if results["notes"]:
+                for n in results["notes"][:2]:
+                    ctx_parts.append(f"Заметка #{n.get('id')} [{n.get('category')}]: {n.get('text', '')[:100]}")
+            if results["diary"]:
+                for d in results["diary"][:2]:
+                    ctx_parts.append(f"Ежедневник #{d.get('seq')} [{d.get('date')} {d.get('start_time')}]: {d.get('title', '')[:100]}")
+
+            if ctx_parts:
+                prompt = (
+                    f"На основе следующих данных из базы кратко ответь на вопрос руководителя: \"{query_str}\"\n"
+                    f"Данные:\n" + "\n".join(ctx_parts) + "\n\n"
+                    f"Правила:\n"
+                    f"1. Ответь строго 1-3 строки без лишней 'воды'.\n"
+                    f"2. Категорически запрещено использовать эмодзи.\n"
+                    f"3. Если спрашивали пароль — четко назови сервис, логин и пароль.\n"
+                    f"4. Если спрашивали задачу, заметку или запись ежедневника — назови номер/дату и статус."
+                )
+                ai_ans = query_gemini_core(prompt, model_key="gemini-3.8-flash", timeout_sec=4)
+                if ai_ans and len(ai_ans.strip()) > 3:
+                    direct_answer = html.escape(sanitize_hud_text(ai_ans))
+        except Exception:
+            pass
+
+    if not direct_answer:
+        ans_lines = []
+        if results["vault"]:
+            for v in results["vault"][:2]:
+                ans_lines.append(f"• Пароль от <b>{html.escape(v['service'])}</b>: логин <code>{html.escape(v['login'])}</code>, пароль <code>{html.escape(v['password'])}</code>")
+        if results["tasks"]:
+            for t in results["tasks"][:2]:
+                st = "[v]" if t.get("status") in ["done", "completed"] else "[ ]"
+                txt_clean = sanitize_hud_text(t.get('text', ''))[:60]
+                ans_lines.append(f"• {st} Задача <b>#{t.get('id')}</b>: {html.escape(txt_clean)}")
+        if results["diary"]:
+            for d in results["diary"][:2]:
+                kind_tag = "[ТРЕН]" if d.get("kind") == "training" else "[ДЕЛО]"
+                txt_clean = sanitize_hud_text(d.get("title", ""))[:50]
+                ans_lines.append(f"• Ежедневник <b>#{d.get('seq')}</b> ({d.get('date')} {d.get('start_time')}) {kind_tag}: {html.escape(txt_clean)}")
+        if results["notes"]:
+            for n in results["notes"][:2]:
+                cat = n.get("category", "Общее")
+                txt_clean = sanitize_hud_text(n.get('text', ''))[:60]
+                ans_lines.append(f"• Заметка <b>#{n.get('id')}</b> [{cat}]: {html.escape(txt_clean)}")
+
+        if ans_lines:
+            direct_answer = "\n".join(ans_lines[:3])
+        else:
+            direct_answer = f"По запросу «{html.escape(query_str)}» совпадений в заметках, задачах, ежедневнике и паролях не найдено."
+
+    results["direct_answer"] = direct_answer
     return results
 
 def format_search_results_card(results):
     q = results.get("query", "")
     notes = results.get("notes", [])
     tasks = results.get("tasks", [])
-    exp = results.get("expenses", [])
+    vault = results.get("vault", [])
+    diary = results.get("diary", [])
+    direct_answer = results.get("direct_answer", "")
 
-    total_hits = len(notes) + len(tasks) + len(exp)
+    total_hits = len(notes) + len(tasks) + len(vault) + len(diary)
 
     lines = [
-        f"<b>ГЛОБАЛЬНЫЙ ПОИСК ПО БАЗЕ: «{html.escape(q)}»</b>",
+        f"<b>ГЛОБАЛЬНЫЙ ПОИСК // СЕМАНТИЧЕСКИЙ СРЕЗ: «{html.escape(q)}»</b>",
         f"Найдено совпадений: <b>{total_hits}</b>",
+        "────────────────────────────────────────",
+        "<b>ПРЯМОЙ ОТВЕТ:</b>",
+        direct_answer,
         "────────────────────────────────────────"
     ]
 
     action_buttons = []
-
-    if total_hits == 0:
-        lines.append("<i>Ничего не найдено. Попробуйте изменить ключевое слово или проверить опечатки.</i>")
-    else:
-        if tasks:
-            lines.append("<b>ЗАДАЧИ:</b>")
-            for t in tasks[:4]:
-                st = "[✓]" if t.get("status") == "done" else "[ ]"
-                lines.append(f" • {st} <b>#{t.get('id')}</b> {html.escape(t.get('text', ''))[:55]}")
-            lines.append("")
-            action_buttons.append({"text": "К Задачам", "callback_data": "nav_tasks"})
-
-        if notes:
-            lines.append("<b>ЗАМЕТКИ:</b>")
-            for n in notes[:4]:
-                cat_badge = f"[{n.get('category', 'Общее')}]"
-                lines.append(f" • <b>#{n.get('id')}</b> <i>{cat_badge}</i>: {html.escape(n.get('text', ''))[:55]}...")
-            lines.append("")
-            for n in notes[:2]:
-                action_buttons.append({"text": f"Заметка #{n.get('id')}", "callback_data": f"note_view_{n.get('id')}"})
-
-        if exp:
-            lines.append("<b>РАСХОДЫ:</b>")
-            for e in exp[:4]:
-                lines.append(f" • <b>{e.get('amount', 0):,.0f} ₽</b> [{e.get('object', 'Общий')}] — {html.escape(e.get('description', ''))[:45]}")
-            lines.append("")
-            action_buttons.append({"text": "К Расходам", "callback_data": "nav_expenses"})
+    if vault:
+        action_buttons.append({"text": "В Сейф Паролей", "callback_data": "nav_pass"})
+    if tasks:
+        action_buttons.append({"text": "К Задачам", "callback_data": "nav_tasks"})
+    if diary:
+        try:
+            import diary_engine
+            for d in diary[:2]:
+                action_buttons.append({"text": f"Ежедневник #{d.get('seq', '?')}", "callback_data": diary_engine._safe_cb_ref("diary_detail_", d)})
+        except Exception:
+            action_buttons.append({"text": "В Ежедневник", "callback_data": "nav_diary"})
+    if notes:
+        for n in notes[:2]:
+            action_buttons.append({"text": f"Заметка #{n.get('id')}", "callback_data": f"note_detail_{n.get('id')}"})
 
     keyboard = []
     if action_buttons:
-        # Разбиваем по 2 кнопки в ряд
         for i in range(0, len(action_buttons), 2):
             keyboard.append(action_buttons[i:i+2])
 
@@ -532,13 +725,11 @@ def format_search_results_card(results):
 
 def get_object_budget_hud(obj_name: str):
     """
-    Формирует интерактивный дашборд бюджета и расходов конкретного объекта.
+    Формирует интерактивный дашборд бюджета конкретного объекта.
     """
     obj_clean = obj_name.strip().upper()
-    expenses = load_expenses()
-    obj_expenses = [e for e in expenses if str(e.get("object", "")).upper() == obj_clean]
-    
-    total_spent = sum([float(e.get("amount", 0)) for e in obj_expenses])
+    obj_expenses = []
+    total_spent = 0.0
     
     # Лимиты по объектам (базовые ориентиры)
     OBJECT_LIMITS = {
@@ -571,15 +762,43 @@ def get_object_budget_hud(obj_name: str):
             d_str = e.get("date", "--")
             lines.append(f"• <b>{e.get('amount', 0):,.0f} ₽</b> ({d_str}) — <i>{html.escape(e.get('description', ''))}</i>")
             
-    lines.append(f"\n<i>Для добавления расхода напишите: <code>расход 15000 {obj_clean} [описание]</code></i>")
+    lines.append(f"\n<i>Учет расходов архивирован (Zero-Expenses Standard).</i>")
     
     markup = {
         "inline_keyboard": [
-            [{"text": f"Добавить расход ({obj_clean})", "callback_data": f"exp_add_prompt_{obj_clean}"}],
             [{"text": "« В Главное Меню", "callback_data": "nav_main"}]
         ]
     }
     return "\n".join(lines), markup
+
+_WEATHER_CACHE = {"ts": 0, "lines": []}
+
+def _format_diary_briefing_lines(target_date: str, limit: int = 5, only_planned: bool = False) -> list:
+    lines = []
+    try:
+        import diary_engine
+        d_path = _resolve_diary_path()
+        sched = diary_engine.get_day_schedule(target_date, path=d_path)
+        items = sched.get("all_day_entries", [])
+        if only_planned:
+            items = [e for e in items if e.get("status", "planned") == "planned"]
+        if not items:
+            lines.append("• <i>Плавающих тренировок и дел нет</i>")
+        else:
+            for item in items[:limit]:
+                badge = "[✓]" if item.get("status") == "done" else ("[ТРЕН]" if item.get("kind") == "training" else "[ДЕЛО]")
+                t_rng = diary_engine._format_time_range(item)
+                title_clean = sanitize_hud_text(item.get("title", ""))[:46]
+                lines.append(f"• <code>{t_rng}</code> {badge} {html.escape(title_clean)}")
+            if len(items) > limit:
+                lines.append(f"  <i>...и еще {len(items) - limit}</i>")
+        windows = sched.get("free_windows", [])
+        if windows:
+            win_str = ", ".join([f"{w['start']}-{w['end']}" for w in windows[:2]])
+            lines.append(f"• <i>Свободные окна:</i> <code>{win_str}</code>")
+    except Exception:
+        lines.append("• <i>Ежедневник: без записей</i>")
+    return lines
 
 def get_morning_briefing_card(user_name="Сергей"):
     """
@@ -590,11 +809,12 @@ def get_morning_briefing_card(user_name="Сергей"):
     • Ночные события и службы: отзывы Яндекс.Карт ЦСЕ + Почта Mail.ru + статус системы
     """
     tasks = load_tasks()
-    active_tasks = [t for t in tasks if t.get("status") not in ["cancelled", "archived"]]
+    active_tasks = [t for t in tasks if t.get("status") not in ["cancelled", "archived"] and not t.get("archived")]
     done_tasks = [t for t in active_tasks if t.get("status") in ["done", "completed"]]
     pending_tasks = [t for t in active_tasks if t.get("status") not in ["done", "completed"]]
     high_prio = [t for t in pending_tasks if t.get("priority") == "high"]
-    top_tasks = (high_prio + [t for t in pending_tasks if t not in high_prio])[:3]
+    other_pending = [t for t in pending_tasks if t not in high_prio]
+    top_tasks = (high_prio + other_pending)[:3]
 
     today_dt = datetime.datetime.now()
     days_ru = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
@@ -610,22 +830,31 @@ def get_morning_briefing_card(user_name="Сергей"):
         "patchy rain possible": "возможен дождь", "thundery outbreaks possible": "возможна гроза"
     }
     w_lines = []
-    import urllib.request
-    try:
-        req = urllib.request.Request("https://wttr.in/Volgograd?format=j1", headers={"User-Agent": "curl/7.68.0"})
-        with urllib.request.urlopen(req, timeout=3) as r:
-            d = json.loads(r.read().decode("utf-8"))
-            curr = d["current_condition"][0]
-            temp = curr.get("temp_C", "--")
-            raw_desc = curr.get("weatherDesc", [{}])[0].get("value", "").strip()
-            desc = curr.get("lang_ru", [{}])[0].get("value", "") if "lang_ru" in curr else ""
-            if not desc:
-                desc = weather_trans.get(raw_desc.lower(), raw_desc.lower())
+    now_ts = time.time()
+    if now_ts - _WEATHER_CACHE.get("ts", 0) < 600 and _WEATHER_CACHE.get("lines"):
+        w_lines = list(_WEATHER_CACHE["lines"])
+    else:
+        import urllib.request
+        try:
+            req = urllib.request.Request("https://wttr.in/Volgograd?format=j1", headers={"User-Agent": "curl/7.68.0"})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                d = json.loads(r.read().decode("utf-8"))
+                curr = d["current_condition"][0]
+                temp = curr.get("temp_C", "--")
+                raw_desc = curr.get("weatherDesc", [{}])[0].get("value", "").strip()
+                desc = curr.get("lang_ru", [{}])[0].get("value", "") if "lang_ru" in curr else ""
+                if not desc:
+                    desc = weather_trans.get(raw_desc.lower(), raw_desc.lower())
+                else:
+                    desc = desc.strip().lower()
+                w_lines.append(f"• <b>Волгоград:</b> <b>{temp}°C</b> ({desc})")
+                _WEATHER_CACHE["ts"] = now_ts
+                _WEATHER_CACHE["lines"] = list(w_lines)
+        except Exception:
+            if _WEATHER_CACHE.get("lines"):
+                w_lines = list(_WEATHER_CACHE["lines"])
             else:
-                desc = desc.strip().lower()
-            w_lines.append(f"• <b>Волгоград:</b> <b>{temp}°C</b> ({desc})")
-    except Exception:
-        w_lines.append("• <b>Волгоград:</b> <b>+18°C</b> (комфортно)")
+                w_lines.append("• <b>Волгоград:</b> <b>+18°C</b> (комфортно)")
 
     # 2. Почасовой график и напоминания на сегодня (reminders_module)
     today_reminders_lines = []
@@ -655,16 +884,8 @@ def get_morning_briefing_card(user_name="Сергей"):
     bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
     tasks_bar_line = f"<b>Прогресс:</b> <code>[{bar}] {pct}%</code> ({done_count}/{tot_tasks} выполнено)"
 
-    # 4. Ночные события: Яндекс.Карты + Почта Mail.ru + Службы
+    # 4. Ночные события: Почта Mail.ru + Службы
     night_events_lines = []
-    try:
-        from yandex_maps_guard import load_reviews_db
-        r_db = load_reviews_db()
-        rev_count = len(r_db)
-        night_events_lines.append(f"• <b>Яндекс.Карты (Бокс ЦСЕ):</b> Рейтинг 5.0 | {rev_count} целевых отзывов (новых замечаний нет)")
-    except Exception:
-        night_events_lines.append("• <b>Яндекс.Карты (Бокс ЦСЕ):</b> Мониторинг активен (Рейтинг 5.0)")
-
     try:
         import email_security_guard
         cfg = email_security_guard.load_config()
@@ -699,6 +920,11 @@ def get_morning_briefing_card(user_name="Сергей"):
     lines.extend(today_reminders_lines)
     lines.append("")
 
+    diary_today_lines = _format_diary_briefing_lines(today_iso, limit=5)
+    lines.append("<b>ЕЖЕДНЕВНИК НА СЕГОДНЯ (ПЛАВАЮЩИЕ):</b>")
+    lines.extend(diary_today_lines)
+    lines.append("")
+
     lines.append("<b>ОПЕРАТИВНЫЕ ЗАДАЧИ:</b>")
     lines.append(tasks_bar_line)
     if top_tasks:
@@ -715,8 +941,9 @@ def get_morning_briefing_card(user_name="Сергей"):
     markup = {
         "inline_keyboard": [
             [
+                {"text": "Ежедневник", "callback_data": "nav_diary"},
                 {"text": "Задачи", "callback_data": "nav_tasks"},
-                {"text": "Напоминания", "callback_data": "nav_reminders"}
+                {"text": "Напоминания", "callback_data": "nav_remind"}
             ],
             [
                 {"text": "Почта", "callback_data": "nav_mail"},
@@ -734,11 +961,14 @@ def get_evening_briefing_card(user_name="Сергей"):
     Формирует вечерний итоговый дайджест руководителя (Evening Executive Digest 21:30):
     • Итоги выполнения задач за день (точный список закрытых задач)
     • Задачи, переходящие на завтра
-    • Финансы и расходы за сегодня
+    • Статус задач и подготовка ко сну
     • Статус системы и планирование на завтра
     """
     now = datetime.datetime.now()
     today_str = now.strftime("%Y-%m-%d")
+    tomorrow_dt = now + datetime.timedelta(days=1)
+    tomorrow_iso = tomorrow_dt.strftime("%Y-%m-%d")
+    tomorrow_display = tomorrow_dt.strftime("%d.%m")
     today_display = now.strftime("%d.%m.%Y")
     days_ru = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
     day_name = days_ru[now.weekday()]
@@ -762,10 +992,6 @@ def get_evening_briefing_card(user_name="Сергей"):
     done_count = len(done_today)
     pct = round((done_count / total_tasks * 100)) if total_tasks > 0 else 0
     bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
-
-    expenses = load_expenses()
-    today_exp = [e for e in expenses if str(e.get("date", "")).startswith(today_str)]
-    today_exp_sum = sum(float(e.get("amount", 0)) for e in today_exp)
 
     lines = [
         f"<b>ВЕЧЕРНИЙ ИТОГОВЫЙ ДАЙДЖЕСТ РУКОВОДИТЕЛЯ</b>",
@@ -798,19 +1024,18 @@ def get_evening_briefing_card(user_name="Сергей"):
         lines.append("  <i>Все задачи закрыты на 100%!</i>")
     lines.append("")
 
-    lines.append("<b>ФИНАНСЫ И ОПЕРАЦИОННЫЕ РАСХОДЫ:</b>")
-    if today_exp:
-        lines.append(f"• Зафиксировано расходов за день: <b>{today_exp_sum:,.0f} ₽</b> ({len(today_exp)} операций)")
-        for e in today_exp[:3]:
-            lines.append(f"  - <i>{e.get('object', 'Общее')}: {e.get('amount', 0):,.0f} ₽ ({html.escape(e.get('description', ''))[:30]})</i>")
-    else:
-        lines.append("• Новых расходов за сегодня не вносилось")
+    diary_tmrw_lines = _format_diary_briefing_lines(tomorrow_iso, limit=4, only_planned=True)
+    lines.append(f"<b>ЕЖЕДНЕВНИК НА ЗАВТРА ({tomorrow_display}):</b>")
+    lines.extend(diary_tmrw_lines)
+    lines.append("")
+
     lines.append("<b>СИСТЕМА:</b> Все сервисы 24/7 работают штатно.")
 
     markup = {
         "inline_keyboard": [
             [
                 {"text": "Запланировать на завтра", "callback_data": "evening_plan_tomorrow"},
+                {"text": "Ежедневник", "callback_data": "nav_diary"},
                 {"text": "Задачи", "callback_data": "nav_tasks"}
             ],
             [
@@ -823,7 +1048,7 @@ def get_evening_briefing_card(user_name="Сергей"):
 
 def create_full_system_backup_zip():
     """
-    Создает полный zip-архив всех баз данных экосистемы (задачи, заметки, расходы, бокс-лаборатория).
+    Создает полный zip-архив всех баз данных экосистемы (задачи, заметки, бокс-лаборатория).
     """
     import zipfile
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -832,8 +1057,8 @@ def create_full_system_backup_zip():
     files_to_pack = [
         ("tasks.json", "/home/home/Документы/2/tasks.json"),
         ("notes.json", "/home/home/Документы/2/notes.json"),
-        ("expenses.json", "/home/home/Документы/2/expenses.json"),
         ("reminders.json", "/home/home/Документы/2/reminders.json"),
+        ("diary.json", "/home/home/Документы/2/diary.json"),
         ("athletes_db.json", os.path.expanduser("~/projects/boxing-sc-lab/data/athletes_db.json"))
     ]
     
@@ -841,5 +1066,9 @@ def create_full_system_backup_zip():
         for arcname, fpath in files_to_pack:
             if os.path.exists(fpath):
                 zf.write(fpath, arcname=arcname)
+    try:
+        os.chmod(zip_path, 0o600)
+    except Exception:
+        pass
                 
     return zip_path

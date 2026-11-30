@@ -22,11 +22,14 @@ import urllib.request
 import urllib.parse
 import urllib.error
 import threading
+import datetime
+from datetime import datetime, timedelta
 import logging
 import logging.handlers
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+from json_store import read_json, atomic_write_json, locked, JsonStoreError
 
 # ═══════════════════════════════════════════════════════════════════
 # Ротируемые логи (5МБ x 3 файла -> vector_bot.log)
@@ -89,20 +92,73 @@ def answer_cb_async(cb_id, text=None):
             payload["text"] = text
         send_api_request("answerCallbackQuery", payload)
     threading.Thread(target=_worker, daemon=True).start()
-try:
-    import speech_recognition as sr
-except ImportError:
-    sr = None
+
+def safe_int(val, default=None):
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return default
+# Lazy import helper: sr is loaded inside download_and_transcribe_voice
+sr = None
 
 from vector_tier1_engine import (
-    load_tasks, save_tasks, add_task, toggle_task, delete_task, clear_completed_tasks,
+    load_tasks, save_tasks, add_task, toggle_task, archive_task, toggle_or_archive_task, delete_task, clear_completed_tasks,
     get_tasks_hud_text, get_tasks_hud_markup,
     parse_executive_voice_summary, format_executive_summary_card,
-    generate_expenses_csv_export, generate_notes_txt_export,
-    load_expenses as load_expenses_tier1, save_expense_entry,
+    extract_executive_voice_summary_ai,
+    generate_notes_txt_export,
     search_all_ecosystem, format_search_results_card,
     get_morning_briefing_card, get_evening_briefing_card, create_full_system_backup_zip
 )
+
+PENDING_VOICE_TASKS = {}
+
+def format_voice_action_card(v_data):
+    note_id = v_data.get("note_id", "?")
+    cat = v_data.get("category", "Общее")
+    summary = v_data.get("summary", "")
+    tasks = v_data.get("tasks", [])
+    raw = v_data.get("raw_text", "")
+
+    lines = [
+        f"<b>ГОЛОСОВОЙ ИИ-СЕКРЕТАРЬ // ЗАМЕТКА #{note_id}</b>",
+        f"Категория: <b>[{cat.upper()}]</b> • Сохранена на диск",
+        "────────────────────────────────────────",
+        f"<b>СУТЬ:</b> {html.escape(summary)}",
+        ""
+    ]
+
+    if tasks:
+        lines.append("<b>ВЫДЕЛЕННЫЕ ЗАДАЧИ:</b>")
+        for idx, t in enumerate(tasks, 1):
+            st = "[✓] " if t.get("added") else ("[!] " if t.get("priority") == "high" else "[•] ")
+            lines.append(f" {st}<b>#{idx}</b> {html.escape(t['text'])}")
+        lines.append("")
+
+    raw_preview = raw[:1000] + ("..." if len(raw) > 1000 else "")
+    lines.append("<b>Исходный текст:</b>")
+    lines.append(f"<code>{html.escape(raw_preview)}</code>")
+
+    rows = []
+    if tasks:
+        unadded = [i for i, t in enumerate(tasks) if not t.get("added")]
+        for idx, t in enumerate(tasks):
+            t_short = t["text"]
+            if len(t_short) > 28:
+                t_short = t_short[:26] + "..."
+            if t.get("added"):
+                rows.append([{"text": f"[✓] Добавлено: {t_short}", "callback_data": "noop"}])
+            else:
+                rows.append([{"text": f"+ Задача: {t_short}", "callback_data": f"add_vtask_{idx}"}])
+
+        if len(unadded) > 1:
+            rows.append([{"text": "+ Добавить все задачи", "callback_data": "add_vtask_all"}])
+    else:
+        rows.append([{"text": "Сделать заметку задачей", "callback_data": f"note_to_task_{note_id}"}])
+
+    rows.append([{"text": "« К заметкам", "callback_data": "nav_notes"}, {"text": "« В Главное Меню", "callback_data": "nav_main"}])
+
+    return "\n".join(lines), {"inline_keyboard": rows}
 
 from vault_manager import format_vault_summary_html, get_vault_data, save_service_credential, delete_vault_credential_smart, smart_add_credential_from_text
 from email_security_guard import run_security_audit, get_mail_dashboard_text, fetch_inbox_summary, categorize_emails_by_topic, auto_sort_inbox_emails
@@ -143,7 +199,11 @@ from cloud_storage_module import (
     get_cloud_hashtag,
     move_cloud_file_category,
     get_cloud_move_markup,
-    prepare_cloud_file_for_send
+    prepare_cloud_file_for_send,
+    get_cloud_entry_name,
+    secure_shred_file,
+    sync_disk_files_to_cloud_index,
+    sanitize_cloud_filename
 )
 from secretary_module import (
     get_secretary_dashboard_text,
@@ -155,30 +215,24 @@ from secretary_module import (
     generate_morning_briefing_text,
     generate_evening_summary_text
 )
-try:
-    from video_analyzer import process_video_upload, process_image_upload, analyze_boxing_technique
-except Exception:
-    try:
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "Спорт", "Разработка", "Видео_метрика"))
-        from video_analyzer import process_video_upload, process_image_upload, analyze_boxing_technique
-    except Exception:
-        process_video_upload = None
-        process_image_upload = None
-        analyze_boxing_technique = None
-try:
-    from sports_library_engine import (
-        search_sports_library_smart,
-        get_all_authors_overview_text,
-        get_author_detail_text,
-        get_special_stack_text,
-        get_library_markup
-    )
-except Exception:
-    search_sports_library_smart = None
-    get_all_authors_overview_text = None
-    get_author_detail_text = None
-    get_special_stack_text = None
-    get_library_markup = None
+# Lazy loader for video_analyzer to avoid loading OpenCV/MediaPipe at startup
+process_video_upload = None
+process_image_upload = None
+analyze_boxing_technique = None
+
+def _get_video_analyzer():
+    global process_video_upload, process_image_upload, analyze_boxing_technique
+    if process_video_upload is None:
+        try:
+            from video_analyzer import process_video_upload, process_image_upload, analyze_boxing_technique
+        except Exception:
+            try:
+                sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "Спорт", "Разработка", "Видео_метрика"))
+                from video_analyzer import process_video_upload, process_image_upload, analyze_boxing_technique
+            except Exception:
+                pass
+    return process_video_upload, process_image_upload, analyze_boxing_technique
+
 from reminders_module import (
     get_reminders_dashboard_text,
     get_reminders_dashboard_markup,
@@ -201,8 +255,7 @@ from construction_control_module import (
     load_construction_progress,
     get_construction_objects_markup,
     get_object_container_card_text,
-    get_object_container_markup,
-    export_object_expenses_csv
+    get_object_container_markup
 )
 from pc_control_engine import (
     get_pc_dashboard_text,
@@ -210,11 +263,12 @@ from pc_control_engine import (
     execute_linux_command_formatted,
     handle_pc_nlp_request
 )
+import secrets
+import diary_engine
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(PROJECT_ROOT, "config.json")
 NOTES_PATH = os.path.join(PROJECT_ROOT, "notes.json")
-EXPENSES_PATH = os.path.join(PROJECT_ROOT, "expenses.json")
 DOWNLOAD_DIR = os.path.join(PROJECT_ROOT, "Переданное_с_телефона")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 FFMPEG_BIN = shutil.which("ffmpeg") or os.path.expanduser("~/.local/bin/ffmpeg")
@@ -251,6 +305,49 @@ GENERAL_KEYWORDS = [
 ]
 
 ACTIVE_CARD_ID = {}
+ACTIVE_CARD_STATE_FILE = os.path.join(PROJECT_ROOT, ".active_card_state.json")
+_card_lock = threading.RLock()
+
+def load_active_cards():
+    global ACTIVE_CARD_ID
+    with _card_lock:
+        if os.path.exists(ACTIVE_CARD_STATE_FILE):
+            try:
+                with open(ACTIVE_CARD_STATE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    ACTIVE_CARD_ID = {int(k): int(v) for k, v in data.items()}
+            except Exception:
+                pass
+
+def save_active_cards():
+    with _card_lock:
+        tmp = f"{ACTIVE_CARD_STATE_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({str(k): v for k, v in ACTIVE_CARD_ID.items()}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, ACTIVE_CARD_STATE_FILE)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+
+def get_active_card(chat_id: int):
+    with _card_lock:
+        if not ACTIVE_CARD_ID:
+            load_active_cards()
+        return ACTIVE_CARD_ID.get(int(chat_id))
+
+def set_active_card(chat_id: int, message_id: int):
+    with _card_lock:
+        ACTIVE_CARD_ID[int(chat_id)] = int(message_id)
+        save_active_cards()
+
+load_active_cards()
 NOTES_CATEGORY_STATE = {} # chat_id -> "overview" | "Спорт" | "Работа" | "Общее"
 PENDING_NOTE_CATEGORY = {} # chat_id -> {"text": str, "type": str, "time": str, "msg_id": int}
 NOTES_SELECT_MODE = {}     # chat_id -> set of selected note IDs
@@ -263,6 +360,319 @@ PENDING_SEARCH_IN_CAT = {}  # chat_id -> "Спорт" | "Работа" | "Общ
 FOLDER_SEARCH_RESULTS = {}  # chat_id -> "search query string"
 PENDING_GLOBAL_SEARCH = {}  # chat_id -> bool
 PENDING_TOMORROW_PLAN = {}   # chat_id -> bool
+PENDING_DIARY_INPUT = {}     # chat_id -> {"kind": str, "date": str}
+PENDING_DIARY_MOVE = {}      # chat_id -> entry_id
+PENDING_DIARY_DRAFT = {}     # draft_id -> {"chat_id": int, "draft": dict, "created_at": float}
+_diary_state_lock = threading.RLock()
+DIARY_DRAFT_TTL_S = 3600
+
+_DIARY_TIME_OR_DATE_HINT_RE = re.compile(
+    r"(?:\d{1,2}[:.]\d{2}|\bв\s+\d{1,2}\b|сегодня|завтра|послезавтра|числ|"
+    r"понед|вторн|сред|четвер|пятн|суббот|воскр|\d{1,2}[./]\d{1,2}|\d{4}-\d{2}-\d{2})",
+    re.IGNORECASE,
+)
+_NON_DIARY_INTENT_RE = re.compile(
+    r"(?:\bнапомни(?:ть)?\b|\bнапоминан\w+\b|"
+    r"^(?:/|bash\b|cmd\b|agent\b|run\b|agy\b|терминал\b|консоль\b|команда\b|"
+    r"ии\b|gpt\b|gemini\b|спроси\s+вектор|вектор[, ]|"
+    r"поиск\b|найди\b|поищи\b|где\b|какой\b|какая\b|какие\b|что\s+решили|вспомни\b|"
+    r"задача\b|поставь\s+задач|добавь\s+(?:в\s+)?задач|новая\s+задач|запиши\s+(?:в\s+)?задач|"
+    r"добавь\s+в\s+заметк|сохрани\s+в\s+заметк|запиши\s+в\s+заметк|"
+    r"сохрани\s+парол|добавь\s+парол|"
+    r"исправь\b|почини\b|проверь\b|проанализируй\b|напиши\b|создай\s+файл|запусти\b|прогони\b|покажи\b|прочитай\b|"
+    r"удали\b|удалить\b|стереть\b|сотри\b|замени\b|допиши\b|объедини\b|сделай\s+бэкап))",
+    re.IGNORECASE,
+)
+
+def get_diary_mini_app_url():
+    base = (os.environ.get("VECTOR_DIARY_URL") or os.environ.get("VECTOR_CLOUD_URL") or "").strip().rstrip("/")
+    if not base:
+        cfg = {}
+        try:
+            if os.path.exists(CONFIG_PATH):
+                with open(CONFIG_PATH, "r", encoding="utf-8") as cf:
+                    cfg = json.load(cf)
+        except Exception:
+            cfg = {}
+        base = str(cfg.get("diary_mini_app_url") or cfg.get("cloud_url") or "https://vector-ai-assistant-u73o.onrender.com").strip().rstrip("/")
+    if not base.startswith("https://"):
+        base = "https://vector-ai-assistant-u73o.onrender.com"
+    if base.endswith("/diary"):
+        return base
+    return f"{base}/diary"
+
+def _cleanup_diary_drafts():
+    now_ts = time.time()
+    with _diary_state_lock:
+        stale = [k for k, v in PENDING_DIARY_DRAFT.items() if now_ts - float(v.get("created_at", 0)) > DIARY_DRAFT_TTL_S]
+        for k in stale:
+            PENDING_DIARY_DRAFT.pop(k, None)
+
+def _clear_diary_pending(chat_id: int):
+    with _diary_state_lock:
+        PENDING_DIARY_INPUT.pop(chat_id, None)
+        PENDING_DIARY_MOVE.pop(chat_id, None)
+
+def _clear_other_prompts_for_diary(chat_id: int):
+    PENDING_TOMORROW_PLAN.pop(chat_id, None)
+    PENDING_GLOBAL_SEARCH.pop(chat_id, None)
+    PENDING_SEARCH_IN_CAT.pop(chat_id, None)
+    QUICK_TARGET_CATEGORY.pop(chat_id, None)
+    PENDING_NOTE_CATEGORY.pop(chat_id, None)
+
+def _sync_diary_bg():
+    if os.environ.get("VECTOR_DISABLE_CLOUD_SYNC") == "1":
+        return
+    default_path = os.path.join(PROJECT_ROOT, "diary.json")
+    if os.path.abspath(diary_engine.DIARY_FILE) != os.path.abspath(default_path):
+        return
+    def _worker():
+        try:
+            import diary_sync
+            diary_sync.sync_diary_bidirectional(diary_path=diary_engine.DIARY_FILE, timeout_sec=35, retries=2)
+        except Exception:
+            pass
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+
+def _render_diary_chat_card(chat_id: int, text: str, markup: dict, msg_id: int | None = None):
+    if msg_id is not None:
+        edit_card(chat_id, msg_id, text, markup)
+        return
+    active_id = get_active_card(chat_id)
+    if active_id:
+        edit_card(chat_id, active_id, text, markup)
+        return
+    res = send_api_request("sendMessage", {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "reply_markup": markup,
+    })
+    if res and res.get("ok"):
+        set_active_card(chat_id, res["result"]["message_id"])
+
+def _is_explicit_diary_command(text_lower: str) -> bool:
+    if not text_lower:
+        return False
+    if _NON_DIARY_INTENT_RE.search(text_lower):
+        return False
+    strict_prefixes = (
+        "добавь тренировку", "добавь плавающую тренировку", "запиши тренировку",
+        "поставь тренировку", "запланируй тренировку", "добавь в ежедневник", "запиши в ежедневник",
+        "внеси в ежедневник", "поставь в ежедневник", "добавь в планировщик",
+        "запиши в планировщик", "добавь в расписание", "запиши в расписание",
+        "поставь в расписание", "запланируй в ", "добавь дело ", "запиши дело ", "запланируй дело ",
+        "добавь встречу", "запиши встречу", "запланируй встречу",
+        "в ежедневник", "в планировщик", "в расписание",
+    )
+    if text_lower.startswith(strict_prefixes):
+        return True
+    if re.search(r"\b(?:в|на)\s+(?:ежедневник|планировщик)\b", text_lower):
+        return True
+    if re.match(r"^(?:плавающ(?:ая|ую)\s+)?тренировка\b", text_lower) and _DIARY_TIME_OR_DATE_HINT_RE.search(text_lower):
+        return True
+    return False
+
+def _create_diary_draft_preview(chat_id: int, draft: dict, msg_id: int | None = None):
+    _cleanup_diary_drafts()
+    clean_draft = {
+        k: draft[k]
+        for k in ("entry_id", "kind", "title", "date", "start_time", "duration_min")
+        if k in draft
+    }
+    draft_id = secrets.token_hex(4)
+    with _diary_state_lock:
+        PENDING_DIARY_DRAFT[draft_id] = {
+            "chat_id": int(chat_id),
+            "draft": clean_draft,
+            "created_at": time.time(),
+        }
+    conflicts, suggested_time = diary_engine.detect_time_conflicts(
+        clean_draft["date"],
+        clean_draft["start_time"],
+        clean_draft.get("duration_min"),
+        exclude_id=clean_draft.get("entry_id"),
+    )
+    text, markup = diary_engine.get_diary_preview_card(draft_id, clean_draft, conflicts, suggested_time)
+    _render_diary_chat_card(chat_id, text, markup, msg_id=msg_id)
+
+def _commit_diary_draft(draft: dict, override_time: str | None = None, force: bool = False) -> tuple[bool, dict | None, list, str | None]:
+    target_time = override_time or draft["start_time"]
+    entry_id = draft.get("entry_id")
+    try:
+        if entry_id:
+            item = diary_engine.update_entry(
+                entry_id,
+                {
+                    "kind": draft["kind"],
+                    "title": draft["title"],
+                    "date": draft["date"],
+                    "start_time": target_time,
+                    "duration_min": draft.get("duration_min"),
+                },
+                force=force,
+            )
+            if not item:
+                return False, None, [], None
+        else:
+            item = diary_engine.add_entry(
+                kind=draft["kind"],
+                title=draft["title"],
+                date_str=draft["date"],
+                start_time=target_time,
+                duration_min=draft.get("duration_min"),
+                force=force,
+            )
+        _sync_diary_bg()
+        return True, item, [], None
+    except diary_engine.DiaryConflictError as ce:
+        return False, None, ce.conflicts, ce.suggested_time
+
+def _handle_diary_view_command(chat_id: int, text_lower: str) -> bool:
+    today_str = diary_engine.today_iso()
+    mini_url = get_diary_mini_app_url()
+    if text_lower in (
+        "/diary", "/planner", "/schedule",
+        "ежедневник", "планировщик", "открой ежедневник", "покажи ежедневник",
+        "расписание", "мое расписание", "моё расписание", "покажи расписание",
+        "расписание на сегодня", "покажи расписание на сегодня", "ежедневник на сегодня",
+        "что на сегодня", "что в ежедневнике на сегодня", "какие дела сегодня", "какие дела на сегодня",
+        "тренировки сегодня", "тренировки на сегодня", "планы на сегодня", "покажи планы на сегодня",
+    ):
+        _clear_other_prompts_for_diary(chat_id)
+        text, markup = diary_engine.get_diary_day_card(today_str, mini_app_url=mini_url)
+        _render_diary_chat_card(chat_id, text, markup)
+        return True
+    if text_lower in (
+        "расписание на завтра", "покажи расписание на завтра", "ежедневник на завтра",
+        "покажи ежедневник на завтра", "что на завтра", "что в ежедневнике на завтра",
+        "какие дела завтра", "какие дела на завтра", "тренировки завтра", "тренировки на завтра",
+        "планы на завтра", "покажи планы на завтра",
+    ):
+        _clear_other_prompts_for_diary(chat_id)
+        tmrw = (diary_engine.now_local().date() + timedelta(days=1)).isoformat()
+        text, markup = diary_engine.get_diary_day_card(tmrw, mini_app_url=mini_url)
+        _render_diary_chat_card(chat_id, text, markup)
+        return True
+    if text_lower in (
+        "расписание на неделю", "покажи расписание на неделю", "ежедневник на неделю",
+        "покажи ежедневник на неделю", "что на неделе", "план на неделю",
+        "планы на неделю", "неделя в ежедневнике",
+    ):
+        _clear_other_prompts_for_diary(chat_id)
+        text, markup = diary_engine.get_diary_week_card(today_str, mini_app_url=mini_url)
+        _render_diary_chat_card(chat_id, text, markup)
+        return True
+    return False
+
+def _handle_diary_text_input(chat_id: int, text: str, text_lower: str) -> bool:
+    try:
+        if _handle_diary_view_command(chat_id, text_lower):
+            return True
+
+        with _diary_state_lock:
+            move_entry_id = PENDING_DIARY_MOVE.pop(chat_id, None)
+            pending_input = PENDING_DIARY_INPUT.pop(chat_id, None) if not move_entry_id else None
+
+        if (move_entry_id or pending_input) and text_lower in ("меню", "главное меню", "в меню"):
+            return False
+
+        if move_entry_id:
+            if text_lower in ("отмена", "отменить", "назад", "стоп"):
+                cancel_item = diary_engine.get_entry_by_ref(move_entry_id)
+                cancel_rows = []
+                if cancel_item:
+                    cancel_rows.append([{"text": "« К записи", "callback_data": diary_engine._safe_cb_ref("diary_detail_", cancel_item)}])
+                cancel_rows.append([{"text": "« В Ежедневник", "callback_data": "nav_diary"}])
+                _render_diary_chat_card(
+                    chat_id,
+                    "<b>Перенос записи отменен.</b>",
+                    {"inline_keyboard": cancel_rows},
+                )
+                return True
+            item = diary_engine.get_entry_by_ref(move_entry_id)
+            if not item:
+                _render_diary_chat_card(
+                    chat_id,
+                    "<b>Запись не найдена или уже удалена.</b>",
+                    {"inline_keyboard": [[{"text": "« В Ежедневник", "callback_data": "nav_diary"}]]},
+                )
+                return True
+            try:
+                parsed = diary_engine.parse_diary_text(
+                    text,
+                    default_kind=item.get("kind", "event"),
+                    default_date=item["date"],
+                )
+            except diary_engine.DiaryValidationError as ve:
+                with _diary_state_lock:
+                    PENDING_DIARY_MOVE[chat_id] = move_entry_id
+                _render_diary_chat_card(
+                    chat_id,
+                    f"<b>Не удалось разобрать дату/время:</b> {html.escape(ve.message)}\nПопробуйте, например: <code>завтра в 19:00</code>",
+                    {"inline_keyboard": [[{"text": "« Отмена", "callback_data": diary_engine._safe_cb_ref("diary_detail_", item)}]]},
+                )
+                return True
+            new_date = parsed["date"] if parsed.get("date_explicit") else item["date"]
+            new_time = parsed["start_time"] if parsed.get("time_explicit") else item["start_time"]
+            new_dur = parsed["duration_min"] if parsed.get("duration_explicit") else item.get("duration_min")
+            draft = {
+                "entry_id": item["id"],
+                "kind": item.get("kind", "event"),
+                "title": item.get("title", ""),
+                "date": new_date,
+                "start_time": new_time,
+                "duration_min": new_dur,
+            }
+            _create_diary_draft_preview(chat_id, draft)
+            return True
+
+        if pending_input:
+            if text_lower in ("отмена", "отменить", "назад", "стоп"):
+                t_date = pending_input.get("date") or diary_engine.today_iso()
+                text_card, markup_card = diary_engine.get_diary_day_card(t_date, mini_app_url=get_diary_mini_app_url())
+                _render_diary_chat_card(chat_id, text_card, markup_card)
+                return True
+            try:
+                parsed = diary_engine.parse_diary_text(
+                    text,
+                    default_kind=pending_input.get("kind", "event"),
+                    default_date=pending_input.get("date"),
+                )
+            except diary_engine.DiaryValidationError as ve:
+                with _diary_state_lock:
+                    PENDING_DIARY_INPUT[chat_id] = pending_input
+                _render_diary_chat_card(
+                    chat_id,
+                    f"<b>Не удалось распознать запись:</b> {html.escape(ve.message)}\nОтправьте текст вида: <code>Персоналка в 18:00 на час</code>",
+                    {"inline_keyboard": [[{"text": "« Отмена", "callback_data": f"diary_day_{pending_input.get('date', diary_engine.today_iso())}"}]]},
+                )
+                return True
+            _create_diary_draft_preview(chat_id, parsed)
+            return True
+
+        if _is_explicit_diary_command(text_lower):
+            try:
+                parsed = diary_engine.parse_diary_text(text)
+            except diary_engine.DiaryValidationError as ve:
+                _render_diary_chat_card(
+                    chat_id,
+                    f"<b>Ежедневник:</b> {html.escape(ve.message)}",
+                    {"inline_keyboard": [[{"text": "« В Ежедневник", "callback_data": "nav_diary"}]]},
+                )
+                return True
+            _create_diary_draft_preview(chat_id, parsed)
+            return True
+
+        return False
+    except JsonStoreError:
+        _render_diary_chat_card(
+            chat_id,
+            "<b>[!] База ежедневника повреждена на диске.</b>\nПроверьте файл <code>diary.json</code> или восстановите резервную копию.",
+            {"inline_keyboard": [[{"text": "« В Главное Меню", "callback_data": "nav_main"}]]},
+        )
+        return True
 
 # ═══════════════════════════════════════════════════════════════════
 # Потокобезопасное хранилище состояний (для постепенной миграции)
@@ -341,14 +751,13 @@ def load_notes():
         if _NOTES_CACHE is not None and mtime == _NOTES_CACHE_MTIME:
             return list(_NOTES_CACHE)
         
-        with open(NOTES_PATH, "r", encoding="utf-8") as f:
-            notes = json.load(f)
-            for n in notes:
-                if "category" not in n or n["category"] not in ["Спорт", "Работа", "Общее"]:
-                    n["category"] = classify_note_category(n.get("text", "")) or "Общее"
-            _NOTES_CACHE = notes
-            _NOTES_CACHE_MTIME = mtime
-            return list(notes)
+        notes = read_json(NOTES_PATH, list)
+        for n in notes:
+            if "category" not in n or n["category"] not in ["Спорт", "Работа", "Общее"]:
+                n["category"] = classify_note_category(n.get("text", "")) or "Общее"
+        _NOTES_CACHE = notes
+        _NOTES_CACHE_MTIME = mtime
+        return list(notes)
     except Exception:
         return _NOTES_CACHE or []
 
@@ -377,12 +786,37 @@ def classify_note_category(text, old_category=""):
         return "Общее"
     return None
 
+def is_test_note(item_or_text):
+    """Строгая проверка на тестовые заметки (как в text, так и в title)"""
+    if isinstance(item_or_text, dict):
+        text = f"{item_or_text.get('text', '')} {item_or_text.get('title', '')}"
+    else:
+        text = str(item_or_text or "")
+    lower = text.lower()
+    return any(marker in lower for marker in [
+        "тестовая заметка",
+        "тестовой заметк",
+        "тестовую заметк",
+        "test_note",
+        "test note",
+        "[test]"
+    ])
+
 def sync_note_markdown_file(note):
     cat = note.get("category", "Общее")
     if cat not in CATEGORY_DIR_MAP:
         cat = "Общее"
         note["category"] = "Общее"
     target_dir = CATEGORY_DIR_MAP[cat]
+
+    # Защитный барьер: никогда не сохранять тестовые заметки на боевой диск
+    try:
+        prod_dir = os.path.abspath(os.path.join(PROJECT_ROOT, "База_Заметок"))
+        if os.path.abspath(target_dir).startswith(prod_dir) and is_test_note(note):
+            return ""
+    except Exception:
+        pass
+
     os.makedirs(target_dir, exist_ok=True)
     
     n_id = note.get("id", 1)
@@ -415,6 +849,10 @@ def sync_note_markdown_file(note):
     try:
         with open(filepath, "w", encoding="utf-8") as mf:
             mf.write(md_content)
+        try:
+            os.chmod(filepath, 0o600)
+        except Exception:
+            pass
         note["file_path"] = filepath
     except Exception:
         pass
@@ -438,153 +876,190 @@ def delete_note_markdown_file(note):
                 pass
 
 def move_note_category(note_id, new_category):
-    invalidate_notes_cache()
-    notes = load_notes()
-    target_note = None
-    for n in notes:
-        if n.get("id") == note_id:
-            old_fp = n.get("file_path")
-            if old_fp and os.path.exists(old_fp):
-                try:
-                    os.remove(old_fp)
-                except Exception:
-                    pass
-            n["category"] = new_category
-            sync_note_markdown_file(n)
-            target_note = n
-            break
-    if target_note:
-        with open(NOTES_PATH, "w", encoding="utf-8") as f:
-            json.dump(notes, f, ensure_ascii=False, indent=2)
-    return target_note
+    with locked(NOTES_PATH):
+        invalidate_notes_cache()
+        notes = load_notes()
+        target_note = None
+        for n in notes:
+            if n.get("id") == note_id:
+                old_fp = n.get("file_path")
+                if old_fp and os.path.exists(old_fp):
+                    try:
+                        os.remove(old_fp)
+                    except Exception:
+                        pass
+                n["category"] = new_category
+                sync_note_markdown_file(n)
+                target_note = n
+                break
+        if target_note:
+            atomic_write_json(NOTES_PATH, notes)
+        return target_note
 
 def save_note(note_text, note_type="текст", category=None):
-    invalidate_notes_cache()
-    notes = load_notes()
-    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    
-    if not category:
-        category = classify_note_category(note_text) or "Общее"
+    is_prod = False
+    try:
+        is_prod = (os.path.abspath(NOTES_PATH) == os.path.abspath(os.path.join(PROJECT_ROOT, "notes.json")))
+    except Exception:
+        pass
+    if is_prod and is_test_note(note_text):
+        raise ValueError(f"[SAFETY BLOCK] Запрещено сохранять тестовую заметку в боевую базу notes.json: {str(note_text)[:50]}")
 
-    new_note = {
-        "id": len(notes) + 1,
-        "time": timestamp,
-        "text": note_text,
-        "type": note_type,
-        "category": category
-    }
-    notes.append(new_note)
-    reindex_notes(notes)
-    
-    for n in notes:
-        if n["id"] == len(notes):
-            sync_note_markdown_file(n)
-            
-    os.makedirs(os.path.dirname(NOTES_PATH), exist_ok=True)
-    with open(NOTES_PATH, "w", encoding="utf-8") as f:
-        json.dump(notes, f, ensure_ascii=False, indent=2)
-    return len(notes)
+    with locked(NOTES_PATH):
+        invalidate_notes_cache()
+        notes = load_notes()
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        
+        if not category:
+            category = classify_note_category(note_text) or "Общее"
+
+        new_note = {
+            "id": len(notes) + 1,
+            "time": timestamp,
+            "text": note_text,
+            "type": note_type,
+            "category": category
+        }
+        notes.append(new_note)
+        reindex_notes(notes)
+        
+        for n in notes:
+            if n["id"] == len(notes):
+                sync_note_markdown_file(n)
+                
+        atomic_write_json(NOTES_PATH, notes)
+        return len(notes)
 
 def append_text_to_note(note_id, extra_text):
-    invalidate_notes_cache()
-    notes = load_notes()
-    updated = False
-    target_note = None
-    for n in notes:
-        if n.get("id") == note_id:
-            old_txt = n["text"].strip()
-            n["text"] = f"{old_txt}\n• {extra_text.strip()}"
-            sync_note_markdown_file(n)
-            updated = True
-            target_note = n
-            break
-    if updated:
-        with open(NOTES_PATH, "w", encoding="utf-8") as f:
-            json.dump(notes, f, ensure_ascii=False, indent=2)
-    return updated, target_note
+    with locked(NOTES_PATH):
+        invalidate_notes_cache()
+        notes = load_notes()
+        updated = False
+        target_note = None
+        for n in notes:
+            if n.get("id") == note_id:
+                old_txt = n["text"].strip()
+                n["text"] = f"{old_txt}\n• {extra_text.strip()}"
+                sync_note_markdown_file(n)
+                updated = True
+                target_note = n
+                break
+        if updated:
+            atomic_write_json(NOTES_PATH, notes)
+        return updated, target_note
 
 def replace_note_text(note_id, new_text):
-    invalidate_notes_cache()
-    notes = load_notes()
-    updated = False
-    for n in notes:
-        if n.get("id") == note_id:
-            n["text"] = new_text
-            sync_note_markdown_file(n)
-            updated = True
-            break
-    if updated:
-        with open(NOTES_PATH, "w", encoding="utf-8") as f:
-            json.dump(notes, f, ensure_ascii=False, indent=2)
-    return updated
+    with locked(NOTES_PATH):
+        invalidate_notes_cache()
+        notes = load_notes()
+        updated = False
+        for n in notes:
+            if n.get("id") == note_id:
+                n["text"] = new_text
+                sync_note_markdown_file(n)
+                updated = True
+                break
+        if updated:
+            atomic_write_json(NOTES_PATH, notes)
+        return updated
 
 def delete_single_note(note_id):
-    invalidate_notes_cache()
-    notes = load_notes()
-    target_note = None
-    for n in notes:
-        if n.get("id") == note_id:
-            target_note = n
-            break
-    if target_note:
-        delete_note_markdown_file(target_note)
-    new_notes = [n for n in notes if n.get("id") != note_id]
-    deleted = len(new_notes) < len(notes)
-    if deleted:
+    with locked(NOTES_PATH):
+        invalidate_notes_cache()
+        notes = load_notes()
+        target_note = None
+        for n in notes:
+            if n.get("id") == note_id:
+                target_note = n
+                break
+        if target_note:
+            delete_note_markdown_file(target_note)
+        new_notes = [n for n in notes if n.get("id") != note_id]
+        deleted = len(new_notes) < len(notes)
+        if deleted:
+            reindex_notes(new_notes)
+            for n in new_notes:
+                sync_note_markdown_file(n)
+            atomic_write_json(NOTES_PATH, new_notes)
+        return deleted
+
+def delete_multiple_notes(note_ids):
+    with locked(NOTES_PATH):
+        invalidate_notes_cache()
+        notes = load_notes()
+        ids_to_del = set(note_ids)
+        for n in notes:
+            if n.get("id") in ids_to_del:
+                delete_note_markdown_file(n)
+        deleted_ids = [n["id"] for n in notes if n.get("id") in ids_to_del]
+        new_notes = [n for n in notes if n.get("id") not in ids_to_del]
         reindex_notes(new_notes)
         for n in new_notes:
             sync_note_markdown_file(n)
-        with open(NOTES_PATH, "w", encoding="utf-8") as f:
-            json.dump(new_notes, f, ensure_ascii=False, indent=2)
-    return deleted
-
-def delete_multiple_notes(note_ids):
-    invalidate_notes_cache()
-    notes = load_notes()
-    ids_to_del = set(note_ids)
-    for n in notes:
-        if n.get("id") in ids_to_del:
-            delete_note_markdown_file(n)
-    deleted_ids = [n["id"] for n in notes if n.get("id") in ids_to_del]
-    new_notes = [n for n in notes if n.get("id") not in ids_to_del]
-    reindex_notes(new_notes)
-    for n in new_notes:
-        sync_note_markdown_file(n)
-    with open(NOTES_PATH, "w", encoding="utf-8") as f:
-        json.dump(new_notes, f, ensure_ascii=False, indent=2)
-    return deleted_ids
+        atomic_write_json(NOTES_PATH, new_notes)
+        return deleted_ids
 
 def merge_notes(note_ids):
-    invalidate_notes_cache()
-    notes = load_notes()
-    target_notes = [n for n in notes if n.get("id") in note_ids]
-    if len(target_notes) < 2:
-        return False, "Для объединения укажите хотя бы 2 заметки (например: <code>Объединить 1, 2</code>)."
+    with locked(NOTES_PATH):
+        invalidate_notes_cache()
+        notes = load_notes()
+        target_notes = [n for n in notes if n.get("id") in note_ids]
+        if len(target_notes) < 2:
+            return False, "Для объединения укажите хотя бы 2 заметки (например: <code>Объединить 1, 2</code>)."
 
-    combined_text = "\n\n".join([f"[Заметка #{n['id']}]:\n{n['text']}" for n in target_notes])
-    first_id = target_notes[0]["id"]
-    
-    for n in notes:
-        if n["id"] == first_id:
-            n["text"] = combined_text
-            n["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        combined_text = "\n\n".join([f"[Заметка #{n['id']}]:\n{n['text']}" for n in target_notes])
+        first_id = target_notes[0]["id"]
+        
+        for n in notes:
+            if n["id"] == first_id:
+                n["text"] = combined_text
+                n["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                sync_note_markdown_file(n)
+                break
+
+        other_ids = [n["id"] for n in target_notes[1:]]
+        for n in notes:
+            if n["id"] in other_ids:
+                delete_note_markdown_file(n)
+                
+        remaining_notes = [n for n in notes if n["id"] not in other_ids]
+        reindex_notes(remaining_notes)
+        for n in remaining_notes:
             sync_note_markdown_file(n)
-            break
 
-    other_ids = [n["id"] for n in target_notes[1:]]
-    for n in notes:
-        if n["id"] in other_ids:
+        atomic_write_json(NOTES_PATH, remaining_notes)
+        return True, f"Заметки {note_ids} успешно объединены в заметку #{first_id}!"
+
+def toggle_note_status(note_id):
+    with locked(NOTES_PATH):
+        invalidate_notes_cache()
+        notes = load_notes()
+        target = None
+        for n in notes:
+            if n.get("id") == note_id:
+                curr = n.get("status", "active")
+                n["status"] = "done" if curr != "done" else "active"
+                target = n
+                sync_note_markdown_file(n)
+                break
+        if target:
+            atomic_write_json(NOTES_PATH, notes)
+            return target
+    # Резервный поиск в задачах vector_tier1_engine
+    try:
+        from vector_tier1_engine import toggle_task
+        return toggle_task(note_id)
+    except Exception:
+        return None
+
+def clear_all_notes():
+    with locked(NOTES_PATH):
+        invalidate_notes_cache()
+        notes = load_notes()
+        for n in notes:
             delete_note_markdown_file(n)
-            
-    remaining_notes = [n for n in notes if n["id"] not in other_ids]
-    reindex_notes(remaining_notes)
-    for n in remaining_notes:
-        sync_note_markdown_file(n)
-
-    with open(NOTES_PATH, "w", encoding="utf-8") as f:
-        json.dump(remaining_notes, f, ensure_ascii=False, indent=2)
-
-    return True, f"Заметки {note_ids} успешно объединены в заметку #{first_id}!"
+        atomic_write_json(NOTES_PATH, [])
+        return True
 
 def get_note_by_id(note_id):
     notes = load_notes()
@@ -593,34 +1068,15 @@ def get_note_by_id(note_id):
             return n
     return None
 
-def load_expenses():
-    if not os.path.exists(EXPENSES_PATH):
-        return []
-    try:
-        with open(EXPENSES_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return []
-
-def save_expense(amount, category):
-    expenses = load_expenses()
-    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    expenses.append({"amount": amount, "category": category, "time": timestamp})
-    os.makedirs(os.path.dirname(EXPENSES_PATH), exist_ok=True)
-    with open(EXPENSES_PATH, "w", encoding="utf-8") as f:
-        json.dump(expenses, f, ensure_ascii=False, indent=2)
-    try:
-        os.chmod(EXPENSES_PATH, 0o600)
-    except Exception:
-        pass
-    return sum(e["amount"] for e in expenses)
-
-def send_api_request(method, payload):
+def send_api_request(method, payload=None, files=None):
     config = load_config()
     token = config.get("telegram_bot_token")
     if not token:
         return None
     
+    if payload is None:
+        payload = {}
+
     if isinstance(payload, dict) and "text" in payload:
         if isinstance(payload["text"], str) and len(payload["text"]) > 4000:
             payload["text"] = payload["text"][:3990] + "..."
@@ -628,7 +1084,10 @@ def send_api_request(method, payload):
     url = f"https://api.telegram.org/bot{token}/{method}"
     session = get_http_session()
     try:
-        resp = session.post(url, json=payload, timeout=8)
+        if files:
+            resp = session.post(url, data=payload, files=files, timeout=35)
+        else:
+            resp = session.post(url, json=payload, timeout=8)
         res_json = resp.json()
         if not res_json.get("ok"):
             desc = res_json.get("description", "")
@@ -636,6 +1095,9 @@ def send_api_request(method, payload):
                 return {"ok": True, "description": "not modified"}
         return res_json
     except Exception as e:
+        if files:
+            print(f"Telegram API Exception on {method} (multipart): {e}")
+            return None
         try:
             data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
@@ -648,7 +1110,7 @@ def send_api_request(method, payload):
 def send_telegram_file(chat_id, file_path, caption=None):
     config = load_config()
     token = config.get("telegram_bot_token")
-    if not token or not os.path.exists(file_path):
+    if not token or not file_path or not os.path.exists(file_path):
         return {"ok": False}
     
     # Защита от сбоя: Telegram Bot API ограничивает отправку документов 50 МБ
@@ -682,7 +1144,7 @@ def send_telegram_file(chat_id, file_path, caption=None):
 def send_telegram_photo(chat_id, photo_path, caption=None, reply_markup=None):
     config = load_config()
     token = config.get("telegram_bot_token")
-    if not token or not os.path.exists(photo_path):
+    if not token or not photo_path or not os.path.exists(photo_path):
         return None
     
     cmd = [
@@ -707,7 +1169,7 @@ def send_telegram_photo(chat_id, photo_path, caption=None, reply_markup=None):
 def send_telegram_voice(chat_id, voice_path, caption=None, reply_markup=None):
     config = load_config()
     token = config.get("telegram_bot_token")
-    if not token or not os.path.exists(voice_path):
+    if not token or not voice_path or not os.path.exists(voice_path):
         return None
     cmd = [
         "curl", "-s", "-X", "POST",
@@ -807,9 +1269,11 @@ def get_antigravity_limits_markup():
 def get_main_dashboard_markup():
     return {
         "inline_keyboard": [
+            [{"text": "Ежедневник (Mini App)", "web_app": {"url": get_diary_mini_app_url()}}, {"text": "Расписание", "callback_data": "nav_diary"}],
             [{"text": "ИИ-Секретарь", "callback_data": "nav_secretary"}, {"text": "Задачи", "callback_data": "nav_tasks"}],
             [{"text": "Заметки", "callback_data": "nav_notes"}, {"text": "Пароли", "callback_data": "nav_pass"}],
-            [{"text": "Напоминания", "callback_data": "nav_remind"}, {"text": "Почта", "callback_data": "nav_mail"}]
+            [{"text": "Напоминания", "callback_data": "nav_remind"}, {"text": "Почта", "callback_data": "nav_mail"}],
+            [{"text": "Поиск", "callback_data": "nav_search"}, {"text": "Утренний Фокус", "callback_data": "nav_briefing"}]
         ]
     }
 
@@ -818,9 +1282,7 @@ def get_main_dashboard_markup():
 def get_construction_markup():
     return {
         "inline_keyboard": [
-            [{"text": "Объекты (Контейнеры объектов)", "callback_data": "const_objects_list"}],
-            [{"text": "Сводка объектов", "callback_data": "const_summary"}, {"text": "Антифрод & Брак", "callback_data": "const_audit"}],
-            [{"text": "Накопительная КС-2", "callback_data": "const_ks2"}, {"text": "Скачать АОСР (.docx)", "callback_data": "const_aosr_last"}],
+            [{"text": "Рабочие Заметки", "callback_data": "notes_cat_Работа"}, {"text": "Рабочие Задачи", "callback_data": "tasks_block_Работа"}],
             [{"text": "« В Главное Меню", "callback_data": "nav_main"}]
         ]
     }
@@ -1010,15 +1472,6 @@ def get_note_detail_markup(note):
 def get_wifi_markup():
     return {
         "inline_keyboard": [
-            [{"text": "Обновить статус Wi-Fi", "callback_data": "action_wifi_refresh"}],
-            [{"text": "« В Главное Меню", "callback_data": "nav_main"}]
-        ]
-    }
-
-def get_cam_markup():
-    return {
-        "inline_keyboard": [
-            [{"text": "Сделать снимок", "callback_data": "action_cam_snap"}],
             [{"text": "« В Главное Меню", "callback_data": "nav_main"}]
         ]
     }
@@ -1032,10 +1485,10 @@ def get_mail_markup():
         ]
     }
 
-def send_main_dashboard(chat_id):
-    banner_path = os.path.join(PROJECT_ROOT, "assets", "vector_ai_welcome_banner.jpg")
-    text = (
-        "<b>ВЕКТОР • МЕНЮ</b> <code>#50 v2.5.0</code>\n\n"
+def get_main_dashboard_text():
+    return (
+        "<b>ВЕКТОР • МЕНЮ</b> <code>#51 v2.5.1-beta</code>\n\n"
+        "• <b>Ежедневник</b> — плавающие тренировки, дела и Mini App планировщик\n"
         "• <b>ИИ-Секретарь</b> — голосовой ввод и быстрые ответы\n"
         "• <b>Задачи</b> — списки дел, чек-листы и поручения\n"
         "• <b>Заметки</b> — база знаний по 3 папкам (Спорт, Работа, Общее)\n"
@@ -1044,12 +1497,19 @@ def send_main_dashboard(chat_id):
         "• <b>Почта</b> — входящие письма и уведомления\n\n"
         "<i>Выберите нужный раздел или надиктуйте голос:</i>"
     )
+
+def get_welcome_text(chat_id=None):
+    return get_main_dashboard_text()
+
+def send_main_dashboard(chat_id):
+    banner_path = os.path.join(PROJECT_ROOT, "assets", "vector_ai_welcome_banner.jpg")
+    text = get_main_dashboard_text()
     markup = get_main_dashboard_markup()
 
     if os.path.exists(banner_path):
         res = send_telegram_photo(chat_id, banner_path, caption=text, reply_markup=markup)
         if res and res.get("ok"):
-            ACTIVE_CARD_ID[chat_id] = res["result"]["message_id"]
+            set_active_card(chat_id, res["result"]["message_id"])
             return
 
     payload = {
@@ -1060,7 +1520,7 @@ def send_main_dashboard(chat_id):
     }
     res = send_api_request("sendMessage", payload)
     if res and res.get("ok"):
-        ACTIVE_CARD_ID[chat_id] = res["result"]["message_id"]
+        set_active_card(chat_id, res["result"]["message_id"])
 
 def edit_card(chat_id, message_id, text, markup=None):
     mk = markup or get_back_button_markup()
@@ -1075,11 +1535,21 @@ def edit_card(chat_id, message_id, text, markup=None):
     }
     res = send_api_request("editMessageText", payload_text)
     if res and res.get("ok"):
-        ACTIVE_CARD_ID[chat_id] = message_id
+        set_active_card(chat_id, message_id)
         return
-    if res and "message is not modified" in str(res.get("description", "")).lower():
-        ACTIVE_CARD_ID[chat_id] = message_id
+    desc = str(res.get("description", "")).lower() if res else ""
+    if "message is not modified" in desc:
+        set_active_card(chat_id, message_id)
         return
+    if "can't parse entities" in desc or "entity" in desc:
+        payload_plain = dict(payload_text)
+        payload_plain.pop("parse_mode", None)
+        clean_txt = re.sub(r'</?(?:b|i|code|pre|a|s|u)(?:\s+[^>]*)?>', '', text)
+        payload_plain["text"] = clean_txt
+        res_plain = send_api_request("editMessageText", payload_plain)
+        if res_plain and res_plain.get("ok"):
+            set_active_card(chat_id, message_id)
+            return
 
     # 2. Если не удалось (исходное сообщение было фото), пробуем изменить подпись
     # НО: Telegram API ограничивает подпись (caption) до 1024 символов.
@@ -1093,11 +1563,20 @@ def edit_card(chat_id, message_id, text, markup=None):
         }
         res_cap = send_api_request("editMessageCaption", payload_cap)
         if res_cap and res_cap.get("ok"):
-            ACTIVE_CARD_ID[chat_id] = message_id
+            set_active_card(chat_id, message_id)
             return
-        if res_cap and "message is not modified" in str(res_cap.get("description", "")).lower():
-            ACTIVE_CARD_ID[chat_id] = message_id
+        desc_cap = str(res_cap.get("description", "")).lower() if res_cap else ""
+        if "message is not modified" in desc_cap:
+            set_active_card(chat_id, message_id)
             return
+        if "can't parse entities" in desc_cap or "entity" in desc_cap:
+            payload_cap_plain = dict(payload_cap)
+            payload_cap_plain.pop("parse_mode", None)
+            payload_cap_plain["caption"] = re.sub(r'</?(?:b|i|code|pre|a|s|u)(?:\s+[^>]*)?>', '', text)
+            res_cap_p = send_api_request("editMessageCaption", payload_cap_plain)
+            if res_cap_p and res_cap_p.get("ok"):
+                set_active_card(chat_id, message_id)
+                return
     # Если текст длиннее 1024 символов, editMessageCaption обрежет его (потеря контента).
     # В этом случае мы пропускаем редактирование подписи и переходим к шагу 3.
 
@@ -1115,7 +1594,16 @@ def edit_card(chat_id, message_id, text, markup=None):
     }
     res_new = send_api_request("sendMessage", send_payload)
     if res_new and res_new.get("ok"):
-        ACTIVE_CARD_ID[chat_id] = res_new["result"]["message_id"]
+        set_active_card(chat_id, res_new["result"]["message_id"])
+        return
+    desc_new = str(res_new.get("description", "")).lower() if res_new else ""
+    if "can't parse entities" in desc_new or "entity" in desc_new:
+        send_payload_plain = dict(send_payload)
+        send_payload_plain.pop("parse_mode", None)
+        send_payload_plain["text"] = re.sub(r'</?(?:b|i|code|pre|a|s|u)(?:\s+[^>]*)?>', '', text)
+        res_new_plain = send_api_request("sendMessage", send_payload_plain)
+        if res_new_plain and res_new_plain.get("ok"):
+            set_active_card(chat_id, res_new_plain["result"]["message_id"])
 
 def get_notes_text(chat_id):
     notes = load_notes()
@@ -1265,42 +1753,13 @@ def get_passwords_markup():
     rows.append([{"text": "« В Главное Меню", "callback_data": "nav_main"}])
     return {"inline_keyboard": rows}
 
-def get_expenses_text():
-    expenses = load_expenses()
-    if not expenses:
-        return (
-            "<b>ТРЕКЕР РАСХОДОВ И ФИНАНСОВ</b>\n\n"
-            "Расходов пока не зафиксировано.\n\n"
-            "<i>Отправьте текст или надиктуйте голосом: <code>1500 обед</code></i>"
-        )
-    total = sum(e.get("amount", 0) for e in expenses)
-    text = f"<b>ВАШИ РАСХОДЫ (Всего: {total:,.0f} руб):</b>\n\n"
-    for e in expenses[-10:]:
-        amt = e.get("amount", 0)
-        cat = e.get("category", e.get("description", "Общее"))
-        dt = e.get("date", e.get("time", ""))
-        text += f" • <b>{amt:,.0f} руб</b> — {cat} ({dt})\n"
-    text += "\n<i>Отправьте '1500 обед', чтобы добавить расход.</i>"
-    return text
-
-def get_expenses_markup():
-    return {
-        "inline_keyboard": [
-            [{"text": "Скачать отчет (Excel / CSV)", "callback_data": "export_expenses_csv"}],
-            [{"text": "« В Главное Меню", "callback_data": "nav_main"}]
-        ]
-    }
-
 def get_daily_summary_text():
     notes = load_notes()
-    expenses = load_expenses()
     today_str = time.strftime("%Y-%m-%d")
     today_notes = [n for n in notes if n.get("time", "").startswith(today_str)]
-    exp_sum = sum(e["amount"] for e in expenses if e.get("time", "").startswith(today_str))
 
     text = f"<b>ИТОГИ И ДАЙДЖЕСТ ЗА СЕГОДНЯ ({today_str}):</b>\n\n"
     text += f"• Всего заметок за сегодня: <b>{len(today_notes)}</b>\n"
-    text += f"• Расходы за сегодня: <b>{exp_sum} руб</b>\n"
     text += f"• Статус защиты почты: <b>АКТИВЕН (0 угроз)</b>\n"
     text += f"• Локация данных: <code>/home/home/Документы/2</code>\n"
     return text
@@ -1328,17 +1787,24 @@ def download_and_transcribe_voice(file_id, update_id):
                 wav_path = ogg_path.replace(".ogg", ".wav")
                 if os.path.exists(FFMPEG_BIN):
                     subprocess.run([FFMPEG_BIN, "-y", "-i", ogg_path, wav_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-                    r = sr.Recognizer()
-                    with sr.AudioFile(wav_path) as source:
-                        audio_data = r.record(source)
-                        recognized_text = r.recognize_google(audio_data, language="ru-RU")
-                        if os.path.exists(wav_path):
-                            os.remove(wav_path)
-                        return ogg_path, recognized_text
+                    try:
+                        import speech_recognition as sr
+                    except ImportError:
+                        sr = None
+                    if sr is not None:
+                        r = sr.Recognizer()
+                        with sr.AudioFile(wav_path) as source:
+                            audio_data = r.record(source)
+                            recognized_text = r.recognize_google(audio_data, language="ru-RU")
+                            if os.path.exists(wav_path):
+                                try: os.remove(wav_path)
+                                except Exception: pass
+                            return ogg_path, recognized_text
     except Exception as e:
         print(f"Ошибка транскрибации голоса: {e}")
         if wav_path and os.path.exists(wav_path):
-            os.remove(wav_path)
+            try: os.remove(wav_path)
+            except Exception: pass
     return ogg_path, None
 
 def handle_callback(cb):
@@ -1348,7 +1814,9 @@ def handle_callback(cb):
     chat_id = msg.get("chat", {}).get("id")
     msg_id = msg.get("message_id")
 
-    if not chat_id or not msg_id:
+    if not chat_id or not msg_id or not cb_data:
+        if cb_id:
+            answer_cb_async(cb_id)
         return
 
     # Anti-flood: игнорировать повторные нажатия той же кнопки в течение 1 секунды
@@ -1392,6 +1860,9 @@ def handle_callback(cb):
             edit_card(chat_id, msg_id, get_secretary_dashboard_text(user_id=chat_id, is_guest=True), get_secretary_markup(is_guest=True))
             return
 
+    if not cb_data.startswith(("diary_add_", "diary_move_")):
+        _clear_diary_pending(int(chat_id))
+
     if cb_data == "nav_boxing":
         boxing_info = (
             "<b>СПОРТИВНАЯ ЭКОСИСТЕМА BOXING PERFORMANCE</b>\n\n"
@@ -1401,38 +1872,20 @@ def handle_callback(cb):
         markup = {
             "inline_keyboard": [
                 [{"text": "Открыть @Performance555_bot", "url": "https://t.me/Performance555_bot"}],
-                [{"text": "[ОТЗЫВЫ ЯНДЕКС.КАРТ]", "callback_data": "nav_reviews"}],
                 [{"text": "« В Главное Меню", "callback_data": "nav_main"}]
             ]
         }
         edit_card(chat_id, msg_id, boxing_info, markup)
-    elif cb_data == "nav_reviews":
-        try:
-            from yandex_maps_guard import get_yandex_reviews_status_card
-            r_text, r_markup = get_yandex_reviews_status_card()
-            edit_card(chat_id, msg_id, r_text, r_markup)
-        except Exception as e:
-            edit_card(chat_id, msg_id, f"Ошибка загрузки отзывов: {e}", {"inline_keyboard": [[{"text": "« Назад", "callback_data": "nav_main"}]]})
-    elif cb_data == "check_yandex_now":
-        try:
-            from yandex_maps_guard import check_and_record_new_yandex_reviews, get_yandex_reviews_status_card
-            check_and_record_new_yandex_reviews()
-            r_text, r_markup = get_yandex_reviews_status_card()
-            edit_card(chat_id, msg_id, r_text, r_markup)
-        except Exception as e:
-            edit_card(chat_id, msg_id, f"Ошибка проверки: {e}", {"inline_keyboard": [[{"text": "« Назад", "callback_data": "nav_reviews"}]]})
-    elif cb_data == "nav_main":
-        text = (
-            "<b>ВЕКТОР • МЕНЮ</b>\n\n"
-            "• <b>ИИ-Секретарь</b> — голосовой ввод и быстрые ответы\n"
-            "• <b>Задачи</b> — списки дел, чек-листы и поручения\n"
-            "• <b>Заметки</b> — база знаний по 3 папкам (Спорт, Работа, Общее)\n"
-            "• <b>Пароли</b> — защищенный сейф логинов и ключей\n"
-            "• <b>Напоминания</b> — контроль дедлайнов и важных встреч\n"
-            "• <b>Почта</b> — входящие письма и уведомления\n\n"
-            "<i>Выберите нужный раздел или надиктуйте голос:</i>"
+    elif cb_data in ["nav_reviews", "check_yandex_now"]:
+        r_text = (
+            "<b>ОТЗЫВЫ ЯНДЕКС.КАРТ BOXING LAB:</b>\n\n"
+            "Мониторинг отзывов зала бокса перенесен в профильный контур <b>Boxing Performance</b> (@Performance555_bot).\n\n"
+            "<i>Все спортивные замеры, трекинг и отзывы зала бокса работают в профильном боте.</i>"
         )
-        edit_card(chat_id, msg_id, text, get_main_dashboard_markup())
+        edit_card(chat_id, msg_id, r_text, {"inline_keyboard": [[{"text": "« В Главное Меню", "callback_data": "nav_main"}]]})
+    elif cb_data == "nav_main":
+        _clear_diary_pending(int(chat_id))
+        edit_card(chat_id, msg_id, get_main_dashboard_text(), get_main_dashboard_markup())
     elif cb_data == "nav_notes":
         NOTES_CATEGORY_STATE[chat_id] = "overview"
         NOTES_BULK_MODE[chat_id] = False
@@ -1461,12 +1914,13 @@ def handle_callback(cb):
         answer_cb_async(cb_id, text="Обычный режим")
         edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
     elif cb_data.startswith("note_sel_toggle_"):
-        n_id = int(cb_data.replace("note_sel_toggle_", ""))
-        sel = NOTES_SELECT_MODE.setdefault(chat_id, set())
-        if n_id in sel:
-            sel.remove(n_id)
-        else:
-            sel.add(n_id)
+        n_id = safe_int(cb_data.replace("note_sel_toggle_", ""))
+        if n_id is not None:
+            sel = NOTES_SELECT_MODE.setdefault(chat_id, set())
+            if n_id in sel:
+                sel.remove(n_id)
+            else:
+                sel.add(n_id)
         answer_cb_async(cb_id)
         edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
     elif cb_data == "note_sel_all_page":
@@ -1502,6 +1956,17 @@ def handle_callback(cb):
             n_id = save_note(pending["text"], note_type=pending.get("type", "текст"), category=cat_chosen)
             answer_cb_async(cb_id, text=f"Сохранено в [{cat_chosen}]!")
             NOTES_CATEGORY_STATE[chat_id] = cat_chosen
+            if pending.get("type") == "голос":
+                parsed_exec = extract_executive_voice_summary_ai(pending["text"])
+                parsed_exec["note_id"] = n_id
+                parsed_exec["category"] = cat_chosen
+                parsed_exec["raw_text"] = pending["text"]
+                PENDING_VOICE_TASKS[chat_id] = parsed_exec
+                LAST_EXECUTIVE_SUMMARY[chat_id] = parsed_exec
+                card_txt, card_mk = format_voice_action_card(parsed_exec)
+                edit_card(chat_id, msg_id, card_txt, card_mk)
+                return
+
             confirm_txt = (
                 f"<b>ЗАМЕТКА #{n_id} СОХРАНЕНА В [{cat_chosen.upper()}]!</b>\n\n"
                 f"<code>{html.escape(pending['text'])}</code>"
@@ -1523,8 +1988,8 @@ def handle_callback(cb):
         NOTES_CATEGORY_STATE[chat_id] = "overview"
         edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
     elif cb_data.startswith("note_move_prompt_"):
-        n_id = int(cb_data.replace("note_move_prompt_", ""))
-        note = get_note_by_id(n_id)
+        n_id = safe_int(cb_data.replace("note_move_prompt_", ""))
+        note = get_note_by_id(n_id) if n_id else None
         curr_c = note.get("category", "Общее") if note else "Общее"
         move_prompt_text = (
             f"<b>ПЕРЕМЕСТИТЬ ЗАМЕТКУ #{n_id}</b>\n\n"
@@ -1541,17 +2006,17 @@ def handle_callback(cb):
         edit_card(chat_id, msg_id, move_prompt_text, move_markup)
     elif cb_data.startswith("note_do_move_"):
         raw_parts = cb_data.replace("note_do_move_", "").split("_", 1)
-        n_id = int(raw_parts[0])
-        new_cat = raw_parts[1]
-        updated_n = move_note_category(n_id, new_cat)
+        n_id = safe_int(raw_parts[0])
+        new_cat = raw_parts[1] if len(raw_parts) > 1 else "Общее"
+        updated_n = move_note_category(n_id, new_cat) if n_id else None
         answer_cb_async(cb_id, text=f"Перемещено в [{new_cat}]!")
         if updated_n:
             edit_card(chat_id, msg_id, get_note_detail_text(updated_n), get_note_detail_markup(updated_n))
         else:
             edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
     elif cb_data.startswith("note_to_task_"):
-        n_id = int(cb_data.replace("note_to_task_", ""))
-        note = get_note_by_id(n_id)
+        n_id = safe_int(cb_data.replace("note_to_task_", ""))
+        note = get_note_by_id(n_id) if n_id else None
         if note:
             t_text = note.get("text", "")
             t_cat = note.get("category", "Общее")
@@ -1572,15 +2037,15 @@ def handle_callback(cb):
         else:
             answer_cb_async(cb_id, text="[!] Заметка не найдена")
     elif cb_data.startswith("note_detail_"):
-        n_id = int(cb_data.replace("note_detail_", ""))
-        note = get_note_by_id(n_id)
+        n_id = safe_int(cb_data.replace("note_detail_", ""))
+        note = get_note_by_id(n_id) if n_id else None
         if note:
             edit_card(chat_id, msg_id, get_note_detail_text(note), get_note_detail_markup(note))
         else:
             edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
     elif cb_data.startswith("note_send_raw_"):
-        n_id = int(cb_data.replace("note_send_raw_", ""))
-        note = get_note_by_id(n_id)
+        n_id = safe_int(cb_data.replace("note_send_raw_", ""))
+        note = get_note_by_id(n_id) if n_id else None
         if note:
             send_api_request("sendMessage", {
                 "chat_id": chat_id,
@@ -1588,13 +2053,14 @@ def handle_callback(cb):
                 "parse_mode": "HTML"
             })
     elif cb_data.startswith("note_delete_"):
-        n_id = int(cb_data.replace("note_delete_", ""))
-        delete_single_note(n_id)
-        answer_cb_async(cb_id, text=f"Заметка #{n_id} удалена!")
+        n_id = safe_int(cb_data.replace("note_delete_", ""))
+        if n_id:
+            delete_single_note(n_id)
+            answer_cb_async(cb_id, text=f"Заметка #{n_id} удалена!")
         edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
     elif cb_data.startswith("note_append_hint_"):
-        n_id = int(cb_data.replace("note_append_hint_", ""))
-        note = get_note_by_id(n_id)
+        n_id = safe_int(cb_data.replace("note_append_hint_", ""))
+        note = get_note_by_id(n_id) if n_id else None
         current_txt = note['text'] if note else ""
         hint_text = (
             f"<b>ДОБАВИТЬ В ЗАМЕТКУ #{n_id}</b>\n\n"
@@ -1607,8 +2073,8 @@ def handle_callback(cb):
         markup = get_note_detail_markup(note) if note else get_back_button_markup()
         edit_card(chat_id, msg_id, hint_text, markup)
     elif cb_data.startswith("note_edit_hint_"):
-        n_id = int(cb_data.replace("note_edit_hint_", ""))
-        note = get_note_by_id(n_id)
+        n_id = safe_int(cb_data.replace("note_edit_hint_", ""))
+        note = get_note_by_id(n_id) if n_id else None
         hint_text = (
             f"<b>ПЕРЕЗАПИСАТЬ ТЕКСТ ЗАМЕТКИ #{n_id} ПОЛНОСТЬЮ</b>\n\n"
             f"Если нужно полностью стереть старый текст и написать с нуля:\n"
@@ -1714,8 +2180,6 @@ def handle_callback(cb):
         idx_str = cb_data.replace("vault_del_", "")
         delete_vault_credential_smart(idx_str)
         edit_card(chat_id, msg_id, get_passwords_text(), get_passwords_markup())
-    elif cb_data == "nav_exp":
-        edit_card(chat_id, msg_id, get_expenses_text())
     elif cb_data == "nav_daily":
         edit_card(chat_id, msg_id, get_daily_summary_text())
     elif cb_data == "nav_mail":
@@ -1728,7 +2192,10 @@ def handle_callback(cb):
         force_ref = (cb_data == "action_fetch_inbox_refresh")
         
         def _fetch_worker():
-            text = fetch_inbox_summary(limit=5, force_refresh=force_ref, account=acc_target)
+            try:
+                text = fetch_inbox_summary(limit=5, force_refresh=force_ref, account=acc_target)
+            except Exception as e:
+                text = f"<b>Ошибка получения писем ({acc_label}):</b>\n<code>{html.escape(str(e)[:250])}</code>"
             refresh_cb = "action_fetch_inbox_gmail" if is_gmail else "action_fetch_inbox_work"
             markup = {
                 "inline_keyboard": [
@@ -1745,7 +2212,10 @@ def handle_callback(cb):
         force_ref = (cb_data == "action_topics_mail_refresh")
         
         def _topics_worker():
-            text = categorize_emails_by_topic(limit=40, force_refresh=force_ref)
+            try:
+                text = categorize_emails_by_topic(limit=40, force_refresh=force_ref)
+            except Exception as e:
+                text = f"<b>Ошибка анализа папок:</b>\n<code>{html.escape(str(e)[:250])}</code>"
             markup = {
                 "inline_keyboard": [
                     [{"text": "Разложить новые письма", "callback_data": "action_sort_mail"}, {"text": "Обновить список", "callback_data": "action_topics_mail_refresh"}],
@@ -1761,7 +2231,10 @@ def handle_callback(cb):
         edit_card(chat_id, msg_id, "<b>ИИ-Сортировка писем на Mail.ru...</b>\n\n<i>Анализируются темы, отправители и распределяются по 3 папкам (Работа, Бухгалтерия, Общее)...</i>", get_mail_markup())
         
         def _sort_worker():
-            text = auto_sort_inbox_emails(max_emails=30)
+            try:
+                text = auto_sort_inbox_emails(max_emails=30)
+            except Exception as e:
+                text = f"<b>Ошибка сортировки писем:</b>\n<code>{html.escape(str(e)[:250])}</code>"
             markup = {
                 "inline_keyboard": [
                     [{"text": "Посмотреть папки", "callback_data": "action_topics_mail"}],
@@ -1777,18 +2250,21 @@ def handle_callback(cb):
         edit_card(chat_id, msg_id, "<b>Сканирование почтового ящика...</b>\n\n<i>Проверка на фишинг, поддельные ссылки и опасные вложения...</i>", get_mail_markup())
         
         def _audit_worker():
-            report = run_security_audit()
-            if report.get("passed"):
-                audit_txt = (
-                    f"<b>АУДИТ БЕЗОПАСНОСТИ ПОЧТЫ (Mail.ru)</b>\n\n"
-                    f"Аккаунт: <code>{report.get('account')}</code>\n"
-                    f"• Всего писем в ящике: <b>{report.get('total_msgs', 0)}</b>\n"
-                    f"• Обнаружено угроз / фишинга: <b>{report.get('threats_count', 0)}</b>\n"
-                    f"• SSL-шифрование IMAP: <b>100% Защищено</b>\n\n"
-                    f"<i>Почтовый ящик в полной безопасности. Подозрительных ссылок и опасных вложений не обнаружено!</i>"
-                )
-            else:
-                audit_txt = f"[!] <b>Результат аудита:</b> <code>{report.get('error', 'Ошибка связи')}</code>"
+            try:
+                report = run_security_audit()
+                if report.get("passed"):
+                    audit_txt = (
+                        f"<b>АУДИТ БЕЗОПАСНОСТИ ПОЧТЫ (Mail.ru)</b>\n\n"
+                        f"Аккаунт: <code>{report.get('account')}</code>\n"
+                        f"• Всего писем в ящике: <b>{report.get('total_msgs', 0)}</b>\n"
+                        f"• Обнаружено угроз / фишинга: <b>{report.get('threats_count', 0)}</b>\n"
+                        f"• SSL-шифрование IMAP: <b>100% Защищено</b>\n\n"
+                        f"<i>Почтовый ящик в полной безопасности. Подозрительных ссылок и опасных вложений не обнаружено!</i>"
+                    )
+                else:
+                    audit_txt = f"[!] <b>Результат аудита:</b> <code>{report.get('error', 'Ошибка связи')}</code>"
+            except Exception as e:
+                audit_txt = f"[!] <b>Ошибка аудита:</b> <code>{html.escape(str(e)[:250])}</code>"
             markup = {
                 "inline_keyboard": [
                     [{"text": "« В Почту", "callback_data": "nav_mail"}, {"text": "Главное Меню", "callback_data": "nav_main"}]
@@ -1852,16 +2328,26 @@ def handle_callback(cb):
     elif cb_data == "nav_secretary":
         edit_card(chat_id, msg_id, get_secretary_dashboard_text(user_id=chat_id, is_guest=is_guest), get_secretary_markup(is_guest=is_guest))
     elif cb_data in ["nav_files", "nav_cloud"]:
+        answer_cb_async(cb_id)
+        edit_card(chat_id, msg_id, get_cloud_dashboard_text(), get_cloud_dashboard_markup())
+    elif cb_data == "cloud_sync_disk":
+        answer_cb_async(cb_id, text="Синхронизация...")
+        added = sync_disk_files_to_cloud_index()
+        msg = f"Синхронизация завершена. Добавлено файлов: {added}" if added > 0 else "Диск полностью синхронизирован. Новых файлов нет."
+        send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": msg})
         edit_card(chat_id, msg_id, get_cloud_dashboard_text(), get_cloud_dashboard_markup())
     elif cb_data == "cloud_cat_current":
+        answer_cb_async(cb_id)
         cat = CLOUD_CAT_STATE.get(chat_id, "all")
         edit_card(chat_id, msg_id, get_cloud_list_text(chat_id, cat), get_cloud_list_markup(chat_id, cat))
     elif cb_data.startswith("cloud_cat_"):
+        answer_cb_async(cb_id)
         cat = cb_data.replace("cloud_cat_", "")
         CLOUD_CAT_STATE[chat_id] = cat
         CLOUD_PAGE_STATE[chat_id] = 1
         edit_card(chat_id, msg_id, get_cloud_list_text(chat_id, cat), get_cloud_list_markup(chat_id, cat))
     elif cb_data.startswith("cloud_page_"):
+        answer_cb_async(cb_id)
         cat = CLOUD_CAT_STATE.get(chat_id, "all")
         page_arg = cb_data.replace("cloud_page_", "")
         files = get_filtered_cloud_files(cat)
@@ -1875,22 +2361,30 @@ def handle_callback(cb):
             send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Текущий лист файлов в Облаке"})
             return
         elif page_arg.isdigit():
-            target_p = int(page_arg)
+            target_p = safe_int(page_arg, 1)
             CLOUD_PAGE_STATE[chat_id] = max(1, min(max_p, target_p))
         edit_card(chat_id, msg_id, get_cloud_list_text(chat_id, cat), get_cloud_list_markup(chat_id, cat))
     elif cb_data.startswith("cloud_file_"):
-        file_id = int(cb_data.replace("cloud_file_", ""))
-        edit_card(chat_id, msg_id, get_cloud_file_detail_text(file_id), get_cloud_file_detail_markup(file_id))
+        answer_cb_async(cb_id)
+        file_id = safe_int(cb_data.replace("cloud_file_", ""))
+        if file_id is not None:
+            edit_card(chat_id, msg_id, get_cloud_file_detail_text(file_id), get_cloud_file_detail_markup(file_id))
     elif cb_data.startswith("cloud_send_"):
-        file_id = int(cb_data.replace("cloud_send_", ""))
-        f_entry = get_cloud_file_by_id(file_id)
+        answer_cb_async(cb_id)
+        file_id = safe_int(cb_data.replace("cloud_send_", ""))
+        f_entry = get_cloud_file_by_id(file_id) if file_id else None
         if f_entry:
-            # Подготовка файла (с на лету расшифровкой при E2EE)
+            # Подготовка файла (с на лету расшифровкой при E2EE в /tmp/vector_dec)
             send_path, orig_name, was_dec = prepare_cloud_file_for_send(file_id)
             if send_path and os.path.exists(send_path):
                 send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Отправка файла в Telegram..."})
                 sec_badge = " [Zero-Knowledge E2EE]" if was_dec else ""
-                send_telegram_file(chat_id, send_path, caption=f"<b>Файл из Вашего Облака{sec_badge}:</b> #{f_entry['id']} <i>{html.escape(orig_name)}</i>")
+                try:
+                    send_telegram_file(chat_id, send_path, caption=f"<b>Файл из Вашего Облака{sec_badge}:</b> #{f_entry['id']} <i>{html.escape(orig_name)}</i>")
+                finally:
+                    # Безопасное уничтожение расшифрованного временного файла (shred -u)
+                    if was_dec and send_path and os.path.exists(send_path):
+                        secure_shred_file(send_path)
             # Fallback на облако Telegram (если локальный удален)
             elif f_entry.get("tg_message_id") and f_entry.get("tg_channel_id"):
                 send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Восстановление из Telegram Cloud..."})
@@ -1898,27 +2392,30 @@ def handle_callback(cb):
                     "chat_id": chat_id,
                     "from_chat_id": f_entry["tg_channel_id"],
                     "message_id": f_entry["tg_message_id"],
-                    "caption": f"<b>Восстановлено из Telegram Cloud:</b> #{f_entry['id']} <i>{html.escape(f_entry['original_name'])}</i>",
+                    "caption": f"<b>Восстановлено из Telegram Cloud:</b> #{f_entry['id']} <i>{html.escape(get_cloud_entry_name(f_entry))}</i>",
                     "parse_mode": "HTML"
                 })
             else:
                 send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "[!] Файл не найден ни на сервере, ни в Telegram Cloud."})
+        else:
+            send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "[!] Файл не найден в базе."})
     elif cb_data.startswith("cloud_chan_"):
-        file_id = int(cb_data.replace("cloud_chan_", ""))
-        f_entry = get_cloud_file_by_id(file_id)
+        answer_cb_async(cb_id)
+        file_id = safe_int(cb_data.replace("cloud_chan_", ""))
+        f_entry = get_cloud_file_by_id(file_id) if file_id else None
         target_chan = get_cloud_channel()
         if not target_chan:
-            edit_card(chat_id, msg_id, "<b>ПРИВЯЗКА КАНАЛА ХРАНИЛИЩА</b>\n\nЧтобы публиковать файлы в ваш канал-хранилище:\n1. Добавьте бота @vsr_guard_bot в администраторы канала.\n2. Напишите в этот чат:\n<code>Канал @имя_канала</code>\n\nПосле этого файлы будут автоматически отправляться в канал с хэштегами!", get_cloud_file_detail_markup(file_id))
+            edit_card(chat_id, msg_id, "<b>ПРИВЯЗКА КАНАЛА ХРАНИЛИЩА</b>\n\nЧтобы публиковать файлы в ваш канал-хранилище:\n1. Добавьте бота @vsr_guard_bot в администраторы канала.\n2. Напишите в этот чат:\n<code>Канал @имя_канала</code>\n\nПосле этого файлы будут автоматически отправляться в канал с хэштегами!", get_cloud_file_detail_markup(file_id) if file_id else get_back_button_markup())
             send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "[!] Канал еще не привязан."})
         elif f_entry and os.path.exists(f_entry.get("path", "")):
             tag = get_cloud_hashtag(f_entry.get("category", "Общая"))
             send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Публикация в {target_chan}..."})
-            cap = f"{tag} <b>{html.escape(f_entry['original_name'])}</b>\n\n<i>Личное Облачное Хранилище • Раздел: {f_entry.get('category', 'Общая')}</i>"
+            cap = f"{tag} <b>{html.escape(get_cloud_entry_name(f_entry))}</b>\n\n<i>Личное Облачное Хранилище • Раздел: {f_entry.get('category', 'Общая')}</i>"
             res_chan = send_telegram_file(target_chan, f_entry["path"], caption=cap)
             if res_chan and res_chan.get("ok"):
                 send_api_request("sendMessage", {
                     "chat_id": chat_id,
-                    "text": f"Файл <b>«{html.escape(f_entry['original_name'])}»</b> успешно опубликован в канал <b>{target_chan}</b> с хэштегом <b>{tag}</b>!",
+                    "text": f"Файл <b>«{html.escape(get_cloud_entry_name(f_entry))}»</b> успешно опубликован в канал <b>{target_chan}</b> с хэштегом <b>{tag}</b>!",
                     "parse_mode": "HTML"
                 })
             else:
@@ -1929,46 +2426,94 @@ def handle_callback(cb):
                 })
         else:
             send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "[!] Файл не найден на диске ПК."})
+    elif cb_data.startswith("cloud_del_ask_"):
+        answer_cb_async(cb_id)
+        file_id = safe_int(cb_data.replace("cloud_del_ask_", ""))
+        if file_id is not None:
+            f_entry = get_cloud_file_by_id(file_id)
+            fname = get_cloud_entry_name(f_entry) if f_entry else f"#{file_id}"
+            confirm_text = (
+                f"<b>ПОДТВЕРЖДЕНИЕ УДАЛЕНИЯ</b>\n\n"
+                f"Вы действительно хотите удалить файл:\n"
+                f"<b>{html.escape(fname)}</b> (#{file_id})?\n\n"
+                f"<i>Файл будет безвозвратно удален с диска и из облачного индекса.</i>"
+            )
+            confirm_markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "Да, удалить файл", "callback_data": f"cloud_del_do_{file_id}"},
+                        {"text": "Отмена", "callback_data": f"cloud_file_{file_id}"}
+                    ]
+                ]
+            }
+            edit_card(chat_id, msg_id, confirm_text, confirm_markup)
+    elif cb_data.startswith("cloud_del_do_"):
+        answer_cb_async(cb_id)
+        file_id = safe_int(cb_data.replace("cloud_del_do_", ""))
+        if file_id is not None:
+            ok = delete_file_from_cloud(file_id)
+            send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Файл удален из Облака!" if ok else "[!] Ошибка удаления"})
+        cat = CLOUD_CAT_STATE.get(chat_id, "all")
+        edit_card(chat_id, msg_id, get_cloud_list_text(chat_id, cat), get_cloud_list_markup(chat_id, cat))
     elif cb_data.startswith("cloud_del_"):
-        file_id = int(cb_data.replace("cloud_del_", ""))
-        ok = delete_file_from_cloud(file_id)
-        send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Файл удален из Облака!" if ok else "[!] Ошибка удаления"})
+        answer_cb_async(cb_id)
+        file_id = safe_int(cb_data.replace("cloud_del_", ""))
+        if file_id is not None:
+            ok = delete_file_from_cloud(file_id)
+            send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Файл удален из Облака!" if ok else "[!] Ошибка удаления"})
         cat = CLOUD_CAT_STATE.get(chat_id, "all")
         edit_card(chat_id, msg_id, get_cloud_list_text(chat_id, cat), get_cloud_list_markup(chat_id, cat))
     elif cb_data.startswith("cloud_move_pick_"):
-        file_id = int(cb_data.replace("cloud_move_pick_", ""))
-        edit_card(chat_id, msg_id, f"<b>ВЫБЕРИТЕ ПАПКУ ДЛЯ ФАЙЛА #{file_id}:</b>", get_cloud_move_markup(file_id))
+        answer_cb_async(cb_id)
+        file_id = safe_int(cb_data.replace("cloud_move_pick_", ""))
+        if file_id is not None:
+            edit_card(chat_id, msg_id, f"<b>ВЫБЕРИТЕ ПАПКУ ДЛЯ ФАЙЛА #{file_id}:</b>", get_cloud_move_markup(file_id))
     elif cb_data.startswith("cloud_move_"):
-        parts = cb_data.split("_")
-        file_id = int(parts[2])
-        new_cat = parts[3]
-        ok, msg = move_cloud_file_category(file_id, new_cat)
-        send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Перемещено в «{new_cat}»!" if ok else "[!] Ошибка"})
-        edit_card(chat_id, msg_id, get_cloud_file_detail_text(file_id), get_cloud_file_detail_markup(file_id))
+        answer_cb_async(cb_id)
+        raw = cb_data[len("cloud_move_"):]
+        parts = raw.split("_", 1)
+        file_id = safe_int(parts[0]) if parts else None
+        if file_id is not None and len(parts) == 2:
+            new_cat = parts[1]
+            ok, msg = move_cloud_file_category(file_id, new_cat)
+            send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Перемещено в «{new_cat}»!" if ok else f"[!] {msg}"})
+            edit_card(chat_id, msg_id, get_cloud_file_detail_text(file_id), get_cloud_file_detail_markup(file_id))
     elif cb_data.startswith("cloud_ephem_"):
-        file_id = int(cb_data.replace("cloud_ephem_", ""))
-        f_entry = get_cloud_file_by_id(file_id)
-        if f_entry:
-            send_path, orig_name, _ = prepare_cloud_file_for_send(file_id)
-            if send_path and os.path.exists(send_path):
-                answer_cb_async(cb_id, text="Отправка эфемерного файла (10 мин)...")
-                cap = f"<b>ЭФЕМЕРНЫЙ ФАЙЛ (УНИЧТОЖЕНИЕ ЧЕРЕЗ 10 МИНУТ)</b>\n<i>{html.escape(orig_name)}</i>\n\n<i>Сообщение будет автоматически удалено из чата через 600 секунд.</i>"
-                res_e = send_telegram_file(chat_id, send_path, caption=cap)
-                msg_id_sent = None
-                if isinstance(res_e, dict) and res_e.get("ok"):
-                    msg_id_sent = res_e.get("result", {}).get("message_id")
-                if msg_id_sent:
+        answer_cb_async(cb_id)
+        file_id = safe_int(cb_data.replace("cloud_ephem_", ""))
+        if file_id is not None:
+            f_entry = get_cloud_file_by_id(file_id)
+            if f_entry:
+                send_path, orig_name, was_dec = prepare_cloud_file_for_send(file_id)
+                if send_path and os.path.exists(send_path):
+                    send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Отправка эфемерного файла (10 мин)..."})
+                    cap = f"<b>ЭФЕМЕРНЫЙ ФАЙЛ (УНИЧТОЖЕНИЕ ЧЕРЕЗ 10 МИНУТ)</b>\n<i>{html.escape(orig_name)}</i>\n\n<i>Сообщение будет автоматически удалено из чата через 600 секунд.</i>"
+                    msg_id_sent = None
                     try:
-                        from ephemeral_share import create_ephemeral_share
-                        create_ephemeral_share(send_path, chat_id, msg_id_sent, ttl_seconds=600, one_time=False)
-                    except Exception as ee:
-                        print(f"Ошибка регистрации эфемерного файла: {ee}")
-                send_api_request("sendMessage", {"chat_id": chat_id, "text": f"<b>Эфемерная доставка активна:</b> Файл #{file_id} отправлен и будет автоматически удален из чата через 10 минут."})
+                        res_e = send_telegram_file(chat_id, send_path, caption=cap)
+                        if isinstance(res_e, dict) and res_e.get("ok"):
+                            msg_id_sent = res_e.get("result", {}).get("message_id")
+                        if msg_id_sent:
+                            try:
+                                from ephemeral_share import create_ephemeral_share
+                                create_ephemeral_share(send_path, chat_id, msg_id_sent, ttl_seconds=600, one_time=False)
+                            except Exception as ee:
+                                print(f"Ошибка регистрации эфемерного файла: {ee}")
+                        send_api_request("sendMessage", {"chat_id": chat_id, "text": f"<b>Эфемерная доставка активна:</b> Файл #{file_id} отправлен и будет автоматически удален из чата через 10 минут."})
+                    finally:
+                        if was_dec and send_path and os.path.exists(send_path):
+                            secure_shred_file(send_path)
+                else:
+                    send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "[!] Файл не найден на диске ПК."})
+            else:
+                send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "[!] Файл не найден в базе."})
     elif cb_data.startswith("cloud_enc_"):
-        file_id = int(cb_data.replace("cloud_enc_", ""))
-        f_entry = get_cloud_file_by_id(file_id)
-        if f_entry and os.path.exists(f_entry.get("path", "")):
-            answer_cb_async(cb_id, text="Шифрование AES-256...")
+        answer_cb_async(cb_id)
+        file_id = safe_int(cb_data.replace("cloud_enc_", ""))
+        if file_id is not None:
+            f_entry = get_cloud_file_by_id(file_id)
+            if f_entry and os.path.exists(f_entry.get("path", "")):
+                send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Шифрование AES-256..."})
             try:
                 from cloud_crypto_engine import encrypt_file_for_cloud
                 enc_meta = encrypt_file_for_cloud(f_entry["path"])
@@ -1976,7 +2521,7 @@ def handle_callback(cb):
                 # Обновляем реестр облака: фиксируем статус шифрования
                 index_data = load_cloud_index()
                 for e in index_data:
-                    if e.get("id") == file_id:
+                    if str(e.get("id")) == str(file_id):
                         e["encrypted"] = True
                         e["enc_path"] = enc_meta["enc_path"]
                         e["path"] = enc_meta["enc_path"]
@@ -1984,11 +2529,12 @@ def handle_callback(cb):
                         break
                 save_cloud_index(index_data)
 
+                orig_display_name = get_cloud_entry_name(f_entry)
                 send_api_request("sendMessage", {
                     "chat_id": chat_id,
                     "text": (
                         f"<b>ФАЙЛ УСПЕШНО ЗАШИФРОВАН (Zero-Knowledge AES-256)</b>\n\n"
-                        f"• Исходный: <code>{html.escape(f_entry['original_name'])}</code>\n"
+                        f"• Исходный: <code>{html.escape(orig_display_name)}</code>\n"
                         f"• Зашифрованный: <code>{html.escape(os.path.basename(enc_meta['enc_path']))}</code>\n"
                         f"• Размер: <b>{enc_meta['enc_size']} байт</b>\n"
                         f"• SHA-256: <code>{enc_meta['sha256'][:16]}...</code>\n\n"
@@ -1999,6 +2545,8 @@ def handle_callback(cb):
                 edit_card(chat_id, msg_id, get_cloud_file_detail_text(file_id), get_cloud_file_detail_markup(file_id))
             except Exception as e:
                 send_api_request("sendMessage", {"chat_id": chat_id, "text": f"[!] Ошибка шифрования: {e}"})
+        else:
+            send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "[!] Файл не найден на диске ПК."})
     elif cb_data == "cloud_crypto_info":
         answer_cb_async(cb_id)
         crypto_text = (
@@ -2023,135 +2571,98 @@ def handle_callback(cb):
         )
         markup = {"inline_keyboard": [[{"text": "« В меню Облака", "callback_data": "nav_cloud"}]]}
         edit_card(chat_id, msg_id, ocr_text, markup)
-    elif cb_data.startswith("inv_confirm_"):
-        parts = cb_data.split("_")
-        obj_name = parts[2] if len(parts) > 2 else "Котово"
-        amt = float(parts[3]) if len(parts) > 3 else 0.0
-        try:
-            from invoice_ocr_parser import record_invoice_expense
-            record_invoice_expense(obj_name, amt, f"Закупка материалов (распознано с чека) по объекту {obj_name}")
-            answer_cb_async(cb_id, text="Расход внесен в КС-2!")
-            res_text = (
-                f"<b>РАСХОД УСПЕШНО ВНЕСЕН В КС-2!</b>\n\n"
-                f"<b>Объект:</b> <code>{obj_name}</code>\n"
-                f"<b>Сумма:</b> <code>{amt:,.2f} ₽</code>\n"
-                f"<b>Дата:</b> <i>{time.strftime('%Y-%m-%d %H:%M')}</i>\n\n"
-                f"Запись добавлена в <code>expenses.json</code>"
-            )
-            markup = {"inline_keyboard": [[{"text": "« В Главное Меню", "callback_data": "nav_main"}]]}
-            edit_card(chat_id, msg_id, res_text, markup)
-        except Exception as e:
-            send_api_request("sendMessage", {"chat_id": chat_id, "text": f"[!] Ошибка записи чека: {e}"})
-    elif cb_data == "inv_cancel":
-        answer_cb_async(cb_id, text="Отменено")
-        edit_card(chat_id, msg_id, "<i>Запись чека отменена.</i>", {"inline_keyboard": [[{"text": "« В Главное Меню", "callback_data": "nav_main"}]]})
+    elif cb_data.startswith("inv_confirm_") or cb_data == "inv_cancel":
+        answer_cb_async(cb_id, text="Учет расходов архивирован")
+        edit_card(chat_id, msg_id, "<i>Учет расходов архивирован. Все документы и чеки сохраняются в Личном Облаке.</i>", {"inline_keyboard": [[{"text": "« В Главное Меню", "callback_data": "nav_main"}]]})
     elif cb_data == "nav_video":
         edit_card(chat_id, msg_id, get_video_dashboard_text(), get_video_markup())
     elif cb_data == "cloud_list":
+        answer_cb_async(cb_id)
         cat = "all"
         CLOUD_CAT_STATE[chat_id] = cat
         CLOUD_PAGE_STATE[chat_id] = 1
         edit_card(chat_id, msg_id, get_cloud_list_text(chat_id, cat), get_cloud_list_markup(chat_id, cat))
     elif cb_data == "cloud_folder_manage":
+        answer_cb_async(cb_id)
         edit_card(chat_id, msg_id, get_cloud_manage_folders_text(), get_cloud_manage_folders_markup())
     elif cb_data == "cloud_folder_add_prompt":
+        answer_cb_async(cb_id)
         edit_card(chat_id, msg_id, "<b>СОЗДАНИЕ ПАПКИ В ОБЛАКЕ</b>\n\nНапишите в чат сообщением или надиктуйте голосом:\n• <code>Создай папку Личное</code>\n• <code>Создай папку Проекты</code>\n• <code>Создай папку Счета</code>\n\nБот мгновенно создаст раздел в Облаке.", get_cloud_manage_folders_markup())
     elif cb_data.startswith("cf_del_"):
+        answer_cb_async(cb_id)
         c_name = cb_data.replace("cf_del_", "")
         ok, msg = delete_cloud_category(c_name)
         send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": msg})
         edit_card(chat_id, msg_id, get_cloud_manage_folders_text(), get_cloud_manage_folders_markup())
     elif cb_data.startswith("cf_ren_"):
+        answer_cb_async(cb_id)
         c_name = cb_data.replace("cf_ren_", "")
         edit_card(chat_id, msg_id, f"<b>ПЕРЕИМЕНОВАНИЕ ПАПКИ «{c_name}»</b>\n\nНапишите в чат или надиктуйте голосом:\n<code>Переименуй папку {c_name} в НовоеНазвание</code>", get_cloud_manage_folders_markup())
     elif cb_data == "nav_remind":
         edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
     elif cb_data.startswith("remind_detail_"):
-        r_id = int(cb_data.replace("remind_detail_", ""))
-        edit_card(chat_id, msg_id, get_reminder_detail_text(r_id), get_reminder_detail_markup(r_id))
+        r_id = safe_int(cb_data.replace("remind_detail_", ""))
+        if r_id is not None:
+            edit_card(chat_id, msg_id, get_reminder_detail_text(r_id), get_reminder_detail_markup(r_id))
     elif cb_data.startswith("remind_snooze_15_"):
-        r_id = int(cb_data.replace("remind_snooze_15_", ""))
-        r = snooze_reminder(r_id, 15)
-        if r:
-            edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} отложено на 15 минут!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>\nНовое время: <b>{r.get('target_datetime','')}</b>", get_reminder_detail_markup(r_id))
-        else:
-            edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
+        r_id = safe_int(cb_data.replace("remind_snooze_15_", ""))
+        if r_id is not None:
+            r = snooze_reminder(r_id, 15)
+            if r:
+                edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} отложено на 15 минут!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>\nНовое время: <b>{r.get('target_datetime','')}</b>", get_reminder_detail_markup(r_id))
+            else:
+                edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
     elif cb_data.startswith("remind_snooze_60_"):
-        r_id = int(cb_data.replace("remind_snooze_60_", ""))
-        r = snooze_reminder(r_id, 60)
-        if r:
-            edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} отложено на 1 час!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>\nНовое время: <b>{r.get('target_datetime','')}</b>", get_reminder_detail_markup(r_id))
-        else:
-            edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
+        r_id = safe_int(cb_data.replace("remind_snooze_60_", ""))
+        if r_id is not None:
+            r = snooze_reminder(r_id, 60)
+            if r:
+                edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} отложено на 1 час!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>\nНовое время: <b>{r.get('target_datetime','')}</b>", get_reminder_detail_markup(r_id))
+            else:
+                edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
     elif cb_data.startswith("remind_snooze_tomorrow_"):
-        r_id = int(cb_data.replace("remind_snooze_tomorrow_", ""))
-        r = snooze_reminder_tomorrow(r_id, 9)
-        if r:
-            edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} перенесено на завтра!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>\nНовое время: <b>{r.get('target_datetime','')}</b> (09:00 MSK)\n\n<i>Оно включено в утренний брифинг.</i>", get_reminder_detail_markup(r_id))
-        else:
-            edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
+        r_id = safe_int(cb_data.replace("remind_snooze_tomorrow_", ""))
+        if r_id is not None:
+            r = snooze_reminder_tomorrow(r_id, 9)
+            if r:
+                edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} перенесено на завтра!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>\nНовое время: <b>{r.get('target_datetime','')}</b> (09:00 MSK)\n\n<i>Оно включено в утренний брифинг.</i>", get_reminder_detail_markup(r_id))
+            else:
+                edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
     elif cb_data.startswith("remind_at_event_"):
-        r_id = int(cb_data.replace("remind_at_event_", ""))
-        r = set_reminder_to_event_time(r_id)
-        if r:
-            edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} переведено на момент начала встречи ({r.get('target_datetime','')})!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>", get_reminder_detail_markup(r_id))
-        else:
-            edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
+        r_id = safe_int(cb_data.replace("remind_at_event_", ""))
+        if r_id is not None:
+            r = set_reminder_to_event_time(r_id)
+            if r:
+                edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} переведено на момент начала встречи ({r.get('target_datetime','')})!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>", get_reminder_detail_markup(r_id))
+            else:
+                edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
     elif cb_data.startswith("remind_done_"):
-        r_id = int(cb_data.replace("remind_done_", ""))
-        complete_reminder(r_id)
-        edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} выполнено и закрыто!</b>\n\n" + get_reminders_dashboard_text(), get_reminders_dashboard_markup())
+        r_id = safe_int(cb_data.replace("remind_done_", ""))
+        if r_id is not None:
+            complete_reminder(r_id)
+            edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} выполнено и закрыто!</b>\n\n" + get_reminders_dashboard_text(), get_reminders_dashboard_markup())
     elif cb_data.startswith("remind_del_"):
-        r_id = int(cb_data.replace("remind_del_", ""))
-        delete_reminder(r_id)
-        edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} удалено.</b>\n\n" + get_reminders_dashboard_text(), get_reminders_dashboard_markup())
+        r_id = safe_int(cb_data.replace("remind_del_", ""))
+        if r_id is not None:
+            delete_reminder(r_id)
+            edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} удалено.</b>\n\n" + get_reminders_dashboard_text(), get_reminders_dashboard_markup())
     elif cb_data == "nav_sec_wifi":
         text = get_wifi_security_report()
         edit_card(chat_id, msg_id, text, get_wifi_markup())
-    elif cb_data in ["nav_construction", "const_summary"]:
+    elif cb_data in ["nav_construction", "const_summary", "const_audit", "const_ks2", "const_aosr_last", "const_objects_list"]:
         edit_card(chat_id, msg_id, get_construction_dashboard_text(), get_construction_markup())
-    elif cb_data == "const_audit":
-        audit_text = (
-            "<b>ИИ-АНТИФРОД & АУДИТ БРАКА («ЦИФРОВОЙ ПРОРАБ 6.0»):</b>\n\n"
-            "<i>Автоматический контроль 6 направлений строительства:</i>\n\n"
-            "1. <b>Теплоснабжение:</b> Детекция кранов ППР, подвесов на проволоку, брака изоляции.\n"
-            "2. <b>Водоснабжение:</b> Контроль сварки ПЭ-100, ГНБ профилей, американок после кранов.\n"
-            "3. <b>Канализация:</b> Запрет прямых врезок под 90° (только косые тройники 45°).\n"
-            "4. <b>Дороги:</b> Запрет укладки асфальта в дождь, проверка подгрунтовки и бордюров.\n"
-            "5. <b>Парки & Благоустройство:</b> Контроль пирога под брусчатку (песок, щебень, геотекстиль).\n"
-            "6. <b>Общестрой:</b> Контроль вибрирования бетона и фиксаторов защитного слоя арматуры."
-        )
-        edit_card(chat_id, msg_id, audit_text, get_construction_markup())
-    elif cb_data == "const_ks2":
-        prog = load_construction_progress()
-        ks2_lines = ["<b>НАКОПИТЕЛЬНАЯ ВЕДОМОСТЬ КС-2 / КС-3 (ООО «ПАРАДИГМА»):</b>\n"]
-        for k, v in list(prog.items())[:8]:
-            ks2_lines.append(f"• <b>{v['city']}, {v['address']}</b>\n  └ Выполнено: <b>{v['done_pct']:.1f}%</b> (<b>{v['done_rub']:,.0f} ₽</b> / {v['contract_sum']:,.0f} ₽)")
-        ks2_lines.append("\n<i>Первоочередной объем к сдаче: Михайловка (Некрасова 26) — 1.5 млн руб.</i>")
-        edit_card(chat_id, msg_id, "\n".join(ks2_lines), get_construction_markup())
-    elif cb_data == "const_aosr_last":
-        import glob
-        acts_dir = "/home/home/Документы/2/Работа/архив_актов"
-        docx_files = glob.glob(os.path.join(acts_dir, "*.docx"))
-        if docx_files:
-            latest_docx = max(docx_files, key=os.path.getmtime)
-            send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Отправка файла АОСР (.docx)..."})
-            send_telegram_file(chat_id, latest_docx, caption=f"<b>Официальный АОСР (РД 11-02-2006):</b> <code>{os.path.basename(latest_docx)}</code>\n\nГотов к печати и подписанию технадзором!")
-        else:
-            send_api_request("answerCallbackQuery", {"callback_query_id": cb_id, "text": "[!] Пока нет сгенерированных актов АОСР."})
-    elif cb_data == "const_objects_list":
-        edit_card(chat_id, msg_id, "<b>ОБЪЕКТЫ СТРОИТЕЛЬНОГО КОНТРОЛЯ — ООО «ПАРАДИГМА»:</b>\n\nВыберите объект для перехода в единый контейнер (финансы, задачи, сметы и заметки):", get_construction_objects_markup())
     elif cb_data.startswith("obj_card_"):
         obj_id = cb_data.replace("obj_card_", "")
         card_text = get_object_container_card_text(obj_id)
         card_markup = get_object_container_markup(obj_id)
         edit_card(chat_id, msg_id, card_text, card_markup)
     elif cb_data.startswith("obj_export_csv_"):
-        obj_id = cb_data.replace("obj_export_csv_", "")
-        answer_cb_async(cb_id, text="Формирование ведомости...")
-        csv_path = export_object_expenses_csv(obj_id)
-        if os.path.exists(csv_path):
-            send_telegram_file(chat_id, csv_path, caption=f"<b>Ведомость расходов по объекту {obj_id.upper()}</b>\n\nОфициальная выгрузка для бухгалтерии и заказчика (Excel/CSV).")
+        answer_cb_async(cb_id, text="Учет расходов архивирован")
+        send_api_request("sendMessage", {
+            "chat_id": chat_id,
+            "text": "<b>УЧЕТ РАСХОДОВ АРХИВИРОВАН:</b>\n\nМодуль сметных расходов перенесен в архив безопасности (Zero-Expenses Standard).",
+            "parse_mode": "HTML"
+        })
     elif cb_data == "nav_sec_briefing":
         briefing_text = generate_morning_briefing_text()
         briefing_markup = {
@@ -2177,27 +2688,66 @@ def handle_callback(cb):
         edit_card(chat_id, msg_id, get_tasks_hud_text(f_mode), get_tasks_hud_markup(f_mode))
     elif cb_data.startswith("task_toggle_"):
         parts = cb_data.split("_")
-        t_id = int(parts[2])
-        f_mode = parts[3] if len(parts) > 3 else "all"
-        pg = int(parts[4]) if len(parts) > 4 else 1
-        t = toggle_task(t_id)
-        if t:
-            st_txt = "Задача выполнена!" if t.get("status") == "done" else "Возвращено в работу"
-            answer_cb_async(cb_id, text=st_txt)
-        edit_card(chat_id, msg_id, get_tasks_hud_text(f_mode, pg), get_tasks_hud_markup(f_mode, pg))
+        t_id = safe_int(parts[2]) if len(parts) > 2 else None
+        if t_id is not None:
+            f_mode = parts[3] if len(parts) > 3 else "all"
+            pg = safe_int(parts[4], 1) if len(parts) > 4 else 1
+            t, action = toggle_or_archive_task(t_id)
+            if t:
+                if action == "archived":
+                    st_txt = f"Задача #{t_id} перенесена в архив!"
+                else:
+                    st_txt = f"[v] Задача #{t_id} выполнена!"
+                answer_cb_async(cb_id, text=st_txt)
+            edit_card(chat_id, msg_id, get_tasks_hud_text(f_mode, pg), get_tasks_hud_markup(f_mode, pg))
     elif cb_data.startswith("task_del_"):
         parts = cb_data.split("_")
-        t_id = int(parts[2])
-        f_mode = parts[3] if len(parts) > 3 else "all"
-        pg = int(parts[4]) if len(parts) > 4 else 1
-        deleted = delete_task(t_id)
-        if deleted:
-            answer_cb_async(cb_id, text="Задача перенесена в архив!")
-        edit_card(chat_id, msg_id, get_tasks_hud_text(f_mode, pg), get_tasks_hud_markup(f_mode, pg))
+        t_id = safe_int(parts[2]) if len(parts) > 2 else None
+        if t_id is not None:
+            f_mode = parts[3] if len(parts) > 3 else "all"
+            pg = safe_int(parts[4], 1) if len(parts) > 4 else 1
+            archived = archive_task(t_id)
+            if archived:
+                answer_cb_async(cb_id, text=f"Задача #{t_id} отправлена в архив!")
+            else:
+                delete_task(t_id)
+                answer_cb_async(cb_id, text=f"Задача #{t_id} удалена!")
+            edit_card(chat_id, msg_id, get_tasks_hud_text(f_mode, pg), get_tasks_hud_markup(f_mode, pg))
+    elif cb_data.startswith("add_vtask_"):
+        v_data = PENDING_VOICE_TASKS.get(chat_id)
+        if not v_data or not v_data.get("tasks"):
+            answer_cb_async(cb_id, text="Задачи уже добавлены или устарели")
+            return
+
+        added_count = 0
+        if cb_data == "add_vtask_all":
+            for tk in v_data["tasks"]:
+                if not tk.get("added"):
+                    add_task(tk["text"], category=v_data.get("category", "Общее"), priority=tk.get("priority", "medium"))
+                    tk["added"] = True
+                    added_count += 1
+        else:
+            try:
+                parts = cb_data.split("_")
+                idx = safe_int(parts[2]) if len(parts) > 2 else None
+                if idx is not None and 0 <= idx < len(v_data["tasks"]) and not v_data["tasks"][idx].get("added"):
+                    tk = v_data["tasks"][idx]
+                    add_task(tk["text"], category=v_data.get("category", "Общее"), priority=tk.get("priority", "medium"))
+                    tk["added"] = True
+                    added_count += 1
+            except Exception:
+                pass
+
+        if added_count > 0:
+            answer_cb_async(cb_id, text=f"Добавлено в задачи: {added_count} шт!")
+            card_txt, card_mk = format_voice_action_card(v_data)
+            edit_card(chat_id, msg_id, card_txt, card_mk)
+        else:
+            answer_cb_async(cb_id, text="Задача уже в трекере!")
     elif cb_data.startswith("task_page_"):
         parts = cb_data.split("_")
         f_mode = parts[2] if len(parts) > 2 else "all"
-        pg = int(parts[3]) if len(parts) > 3 else 1
+        pg = safe_int(parts[3], 1) if len(parts) > 3 else 1
         edit_card(chat_id, msg_id, get_tasks_hud_text(f_mode, pg), get_tasks_hud_markup(f_mode, pg))
     elif cb_data == "task_clear_done":
         cnt = clear_completed_tasks()
@@ -2210,12 +2760,12 @@ def handle_callback(cb):
         PENDING_GLOBAL_SEARCH[chat_id] = True
         answer_cb_async(cb_id, text="Введите поисковый запрос")
         search_prompt_txt = (
-            "<b>ГЛОБАЛЬНЫЙ УМНЫЙ ПОИСК ПО БАЗЕ</b>\n\n"
-            "Отправьте любое <b>слово, номер акта, объект или сумму</b> сообщением в чат (или надиктуйте голосом):\n\n"
-            "• <i>«Котово»</i>, <i>«Дубовка»</i>\n"
-            "• <i>«Арматура»</i>, <i>«краска»</i>, <i>«бетон»</i>\n"
-            "• <i>«Спарринг»</i>, <i>«rMSSD»</i>, <i>«договор»</i>\n\n"
-            "<i>Бот найдет совпадения одновременно в Заметках, Задачах и КС-2!</i>"
+            "<b>ГЛОБАЛЬНЫЙ СЕМАНТИЧЕСКИЙ ПОИСК</b>\n\n"
+            "Задайте любой вопрос или ключевое слово в чат (текстом или надиктуйте голосом):\n\n"
+            "• <i>«Где пароль от почты?»</i>\n"
+            "• <i>«Найди заметку про договор»</i>\n"
+            "• <i>«Что решили по Котово?»</i>\n\n"
+            "<i>Поиск работает одновременно по Заметкам, Задачам и Сейфу Паролей.</i>"
         )
         edit_card(chat_id, msg_id, search_prompt_txt, {"inline_keyboard": [[{"text": "« В Главное Меню", "callback_data": "nav_main"}]]})
     elif cb_data == "exec_save_tasks":
@@ -2227,30 +2777,6 @@ def handle_callback(cb):
             edit_card(chat_id, msg_id, get_tasks_hud_text("all"), get_tasks_hud_markup("all"))
         else:
             answer_cb_async(cb_id, text="[!] Нет задач для сохранения")
-    elif cb_data == "exec_save_expense":
-        last_exec = LAST_EXECUTIVE_SUMMARY.get(chat_id)
-        if last_exec and last_exec.get("amounts"):
-            last_obj = last_exec.get("object") or "Общий"
-            for a in last_exec["amounts"]:
-                save_expense_entry(a, last_exec.get("summary", "Расход с объекта"), obj_name=last_obj)
-            answer_cb_async(cb_id, text=f"Расход записан в КС-2 ({last_obj})!")
-            from vector_tier1_engine import get_object_budget_hud
-            hud_txt, hud_mk = get_object_budget_hud(last_obj)
-            edit_card(chat_id, msg_id, f"<b>РАСХОД ЗАФИКСИРОВАН:</b> {last_exec.get('summary', '')}\n\n{hud_txt}", hud_mk)
-        else:
-            answer_cb_async(cb_id, text="[!] Нет сумм для записи")
-    elif cb_data.startswith("exp_add_prompt_"):
-        obj_p = cb_data.replace("exp_add_prompt_", "")
-        answer_cb_async(cb_id, text=f"Напишите сумму расхода по {obj_p}")
-        prompt_t = (
-            f"<b>ДОБАВЛЕНИЕ РАСХОДА // {obj_p}</b>\n\n"
-            f"Отправьте в чат сообщение или надиктуйте голосом:\n\n"
-            f"• <code>{obj_p} купили краску 28500</code>\n"
-            f"• <code>расход 45000 {obj_p} металл</code>\n"
-            f"• <code>потратили 12000 на доставку</code>\n\n"
-            f"Сумма автоматически запишется в смету КС-2."
-        )
-        edit_card(chat_id, msg_id, prompt_t, {"inline_keyboard": [[{"text": f"« К объекту {obj_p}", "callback_data": "nav_work"}]]})
     elif cb_data == "exec_save_note":
         last_exec = LAST_EXECUTIVE_SUMMARY.get(chat_id)
         if last_exec:
@@ -2267,7 +2793,7 @@ def handle_callback(cb):
             else:
                 entry = add_reminder(f"Напомни через 30 минут {last_exec.get('summary', 'проверить задачу')}", is_voice=True)
                 answer_cb_async(cb_id, text="Напоминание установлено на 30 мин!")
-            edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_markup())
+            edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
     elif cb_data == "exec_save_channel":
         last_exec = LAST_EXECUTIVE_SUMMARY.get(chat_id)
         if last_exec:
@@ -2279,13 +2805,6 @@ def handle_callback(cb):
                 answer_cb_async(cb_id, text="Опубликовано в канал Cloud storage!")
             else:
                 answer_cb_async(cb_id, text="[!] Канал Cloud storage не привязан")
-    elif cb_data == "export_expenses_csv":
-        csv_path = generate_expenses_csv_export()
-        if os.path.exists(csv_path):
-            send_telegram_file(chat_id, csv_path, caption="<b>Выписка всех расходов (Excel CSV)</b>")
-            answer_cb_async(cb_id, text="Отчет сформирован и отправлен!")
-        else:
-            answer_cb_async(cb_id, text="[!] Ошибка формирования отчета")
     elif cb_data == "export_notes_txt":
         txt_path = generate_notes_txt_export()
         if os.path.exists(txt_path):
@@ -2293,7 +2812,7 @@ def handle_callback(cb):
             answer_cb_async(cb_id, text="Архив сформирован и отправлен!")
         else:
             answer_cb_async(cb_id, text="[!] Ошибка формирования архива")
-    elif cb_data in ["nav_briefing", "action_refresh_briefing"]:
+    elif cb_data in ["nav_briefing", "action_refresh_briefing", "nav_morning_focus"]:
         from vector_tier1_engine import get_morning_briefing_card
         br_text, br_mk = get_morning_briefing_card(user_name="Сергей")
         edit_card(chat_id, msg_id, br_text, br_mk)
@@ -2388,7 +2907,7 @@ def handle_callback(cb):
         text = (
             "<b>СПРАВКА И ВОЗМОЖНОСТИ БОТА</b>\n\n"
             "<b>ВЕКТОР</b> — ваш персональный автономный ИИ-ассистент 2026:\n\n"
-            "<b>Сборка:</b> <code>#50 • v2.5.0 (GOLD MASTER // ЭТАЛОН)</code>\n"
+            "<b>Сборка:</b> <code>#51 • v2.5.1-beta (DIARY BETA)</code>\n"
             "<b>Эргономика:</b> Адаптировано под экраны смартфонов 6.1 дюйма\n"
             "<b>Статус:</b> 100% тестов пройдены, режим 24/7 активен\n\n"
             "• <b>Голосовое управление:</b> Отправляйте голосовые сообщения любой длины — бот мгновенно расшифрует их и разложит по нужным категориям.\n"
@@ -2406,25 +2925,306 @@ def handle_callback(cb):
         edit_card(chat_id, msg_id, text, get_main_dashboard_markup())
     elif cb_data in ["nav_limits", "nav_limits_refresh"]:
         edit_card(chat_id, msg_id, get_limits_dashboard_text(), get_antigravity_limits_markup())
+    elif cb_data == "nav_diary" or cb_data.startswith("diary_"):
+        _handle_diary_callback(int(chat_id), msg_id, cb_data)
+
+def _safe_diary_date_from_cb(raw_part: str) -> str:
+    cand = str(raw_part or "").strip()
+    if not cand:
+        return diary_engine.today_iso()
+    try:
+        return diary_engine.validate_date_str(cand)
+    except diary_engine.DiaryValidationError:
+        return diary_engine.today_iso()
+
+def _handle_diary_callback(chat_id: int, msg_id: int, cb_data: str):
+    mini_url = get_diary_mini_app_url()
+    _clear_other_prompts_for_diary(chat_id)
+    try:
+        _handle_diary_callback_inner(chat_id, msg_id, cb_data, mini_url)
+    except JsonStoreError:
+        edit_card(
+            chat_id,
+            msg_id,
+            "<b>[!] База ежедневника повреждена на диске.</b>\nПроверьте файл <code>diary.json</code> или восстановите резервную копию.",
+            {"inline_keyboard": [[{"text": "« В Главное Меню", "callback_data": "nav_main"}]]},
+        )
+
+
+def _handle_diary_callback_inner(chat_id: int, msg_id: int, cb_data: str, mini_url: str):
+    if cb_data == "nav_diary":
+        text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
+        edit_card(chat_id, msg_id, text, markup)
+        return
+
+    if cb_data.startswith("diary_day_"):
+        target_date = _safe_diary_date_from_cb(cb_data[len("diary_day_"):])
+        text, markup = diary_engine.get_diary_day_card(target_date, mini_app_url=mini_url)
+        edit_card(chat_id, msg_id, text, markup)
+        return
+
+    if cb_data.startswith("diary_week_"):
+        target_date = _safe_diary_date_from_cb(cb_data[len("diary_week_"):])
+        text, markup = diary_engine.get_diary_week_card(target_date, mini_app_url=mini_url)
+        edit_card(chat_id, msg_id, text, markup)
+        return
+
+    if cb_data.startswith("diary_add_training_") or cb_data.startswith("diary_add_event_"):
+        kind = "training" if cb_data.startswith("diary_add_training_") else "event"
+        prefix = "diary_add_training_" if kind == "training" else "diary_add_event_"
+        target_date = _safe_diary_date_from_cb(cb_data[len(prefix):])
+        with _diary_state_lock:
+            PENDING_DIARY_MOVE.pop(chat_id, None)
+            PENDING_DIARY_INPUT[chat_id] = {"kind": kind, "date": target_date}
+        text, markup = diary_engine.get_diary_prompt_card(kind, date_str=target_date, mini_app_url=mini_url)
+        edit_card(chat_id, msg_id, text, markup)
+        return
+
+    if cb_data.startswith("diary_detail_"):
+        entry_id = cb_data[len("diary_detail_"):].strip()
+        text, markup = diary_engine.get_diary_detail_card(entry_id, mini_app_url=mini_url)
+        edit_card(chat_id, msg_id, text, markup)
+        return
+
+    if cb_data.startswith("diary_done_"):
+        ref = cb_data[len("diary_done_"):].strip()
+        found = diary_engine.get_entry_by_ref(ref)
+        item = diary_engine.toggle_entry_done(found["id"]) if found else None
+        if item:
+            _sync_diary_bg()
+            text, markup = diary_engine.get_diary_detail_card(item["id"], mini_app_url=mini_url)
+        else:
+            text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
+        edit_card(chat_id, msg_id, text, markup)
+        return
+
+    if cb_data.startswith("diary_flip_"):
+        entry_id = cb_data[len("diary_flip_"):].strip()
+        item = diary_engine.get_entry_by_ref(entry_id)
+        if item:
+            new_kind = "event" if item.get("kind") == "training" else "training"
+            updated = diary_engine.update_entry(item["id"], {"kind": new_kind}, force=True)
+            if updated:
+                _sync_diary_bg()
+                text, markup = diary_engine.get_diary_detail_card(updated["id"], mini_app_url=mini_url)
+            else:
+                text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
+        else:
+            text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
+        edit_card(chat_id, msg_id, text, markup)
+        return
+
+    if cb_data.startswith("diary_nextday_"):
+        ref = cb_data[len("diary_nextday_"):].strip()
+        item = diary_engine.get_entry_by_ref(ref)
+        if not item:
+            text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
+            edit_card(chat_id, msg_id, text, markup)
+            return
+        next_date = (datetime.strptime(item["date"], "%Y-%m-%d").date() + timedelta(days=1)).isoformat()
+        try:
+            updated = diary_engine.update_entry(item["id"], {"date": next_date}, force=False)
+            if updated:
+                _sync_diary_bg()
+                text, markup = diary_engine.get_diary_detail_card(updated["id"], mini_app_url=mini_url)
+            else:
+                text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
+            edit_card(chat_id, msg_id, text, markup)
+        except diary_engine.DiaryConflictError:
+            draft = {
+                "entry_id": item["id"],
+                "kind": item.get("kind", "event"),
+                "title": item.get("title", ""),
+                "date": next_date,
+                "start_time": item.get("start_time", "10:00"),
+                "duration_min": item.get("duration_min"),
+            }
+            _create_diary_draft_preview(chat_id, draft, msg_id=msg_id)
+        return
+
+    if cb_data.startswith("diary_remind30_"):
+        ref = cb_data[len("diary_remind30_"):].strip()
+        item = diary_engine.get_entry_by_ref(ref)
+        if not item:
+            text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
+            edit_card(chat_id, msg_id, text, markup)
+            return
+        start_dt = datetime.strptime(f"{item['date']} {item['start_time']}", "%Y-%m-%d %H:%M")
+        now_naive = diary_engine.now_local().replace(tzinfo=None)
+        if start_dt <= now_naive:
+            edit_card(
+                chat_id,
+                msg_id,
+                (
+                    f"<b>[!] Время записи #{item.get('seq', '?')} уже прошло.</b>\n"
+                    f"Дата и время: <code>{item['date']} {item['start_time']}</code>"
+                ),
+                {"inline_keyboard": [[{"text": "« К записи", "callback_data": diary_engine._safe_cb_ref("diary_detail_", item)}]]},
+            )
+            return
+        rem_dt = start_dt - timedelta(minutes=30)
+        if rem_dt <= now_naive:
+            rem_dt = start_dt
+            note_msg = "До начала меньше 30 мин — напоминание поставлено на время старта."
+        else:
+            note_msg = "Разовое напоминание за 30 минут до начала установлено."
+        rem_label = f"[Ежедневник #{item.get('seq', '?')}] {item.get('title', '')}"
+        rem_entry = add_reminder(rem_label, is_voice=False, custom_dt=rem_dt)
+        edit_card(
+            chat_id,
+            msg_id,
+            (
+                f"<b>НАПОМИНАНИЕ #{rem_entry['id']} УСТАНОВЛЕНО</b>\n"
+                "────────────────────────────────────────\n"
+                f"<b>Запись:</b> {html.escape(item.get('title', ''))}\n"
+                f"<b>Сигнал:</b> <code>{rem_entry['target_datetime']}</code>\n"
+                f"<i>{note_msg}</i>"
+            ),
+            {
+                "inline_keyboard": [
+                    [{"text": "« К записи", "callback_data": diary_engine._safe_cb_ref("diary_detail_", item)}],
+                    [{"text": "Все напоминания", "callback_data": "nav_remind"}, {"text": "« В Меню", "callback_data": "nav_main"}],
+                ]
+            },
+        )
+        return
+
+    if cb_data.startswith("diary_move_"):
+        entry_id = cb_data[len("diary_move_"):].strip()
+        item = diary_engine.get_entry_by_ref(entry_id)
+        if not item:
+            text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
+            edit_card(chat_id, msg_id, text, markup)
+            return
+        with _diary_state_lock:
+            PENDING_DIARY_INPUT.pop(chat_id, None)
+            PENDING_DIARY_MOVE[chat_id] = item["id"]
+        move_text = (
+            f"<b>ПЕРЕНОС ЗАПИСИ #{item.get('seq', '?')}</b>\n"
+            f"<b>{html.escape(item.get('title', ''))}</b>\n"
+            f"Текущее время: <code>{item['date']} {item['start_time']}</code>\n"
+            "────────────────────────────────────────\n"
+            "Отправьте новую дату и/или время текстом или голосом:\n"
+            "• <code>завтра в 19:00</code>\n"
+            "• <code>18:30</code> (на ту же дату)\n"
+            "• <code>5 декабря 11:00 на 90 мин</code>"
+        )
+        move_mk = {
+            "inline_keyboard": [
+                [{"text": "« Отмена", "callback_data": diary_engine._safe_cb_ref("diary_detail_", item)}]
+            ]
+        }
+        edit_card(chat_id, msg_id, move_text, move_mk)
+        return
+
+    if cb_data.startswith("diary_del_"):
+        ref = cb_data[len("diary_del_"):].strip()
+        item = diary_engine.get_entry_by_ref(ref)
+        target_date = item["date"] if item else diary_engine.today_iso()
+        if item and diary_engine.delete_entry(item["id"]):
+            _sync_diary_bg()
+        text, markup = diary_engine.get_diary_day_card(target_date, mini_app_url=mini_url)
+        edit_card(chat_id, msg_id, text, markup)
+        return
+
+    if cb_data.startswith("diary_draft_"):
+        _cleanup_diary_drafts()
+        op = None
+        draft_id = ""
+        for cand_op in ("save", "force", "shift", "flip", "cancel"):
+            pref = f"diary_draft_{cand_op}_"
+            if cb_data.startswith(pref):
+                op = cand_op
+                draft_id = cb_data[len(pref):].strip()
+                break
+        if not op or not draft_id:
+            text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
+            edit_card(chat_id, msg_id, text, markup)
+            return
+
+        with _diary_state_lock:
+            rec = PENDING_DIARY_DRAFT.get(draft_id)
+            if not rec or int(rec.get("chat_id", -1)) != int(chat_id):
+                rec = None
+            elif op in ("cancel", "save", "force", "shift"):
+                rec = PENDING_DIARY_DRAFT.pop(draft_id, None)
+
+        if not rec:
+            edit_card(
+                chat_id,
+                msg_id,
+                "<b>Черновик записи устарел или уже обработан.</b>",
+                {"inline_keyboard": [[{"text": "« В Ежедневник", "callback_data": "nav_diary"}]]},
+            )
+            return
+
+        draft = dict(rec["draft"])
+        if op == "cancel":
+            text, markup = diary_engine.get_diary_day_card(draft.get("date") or diary_engine.today_iso(), mini_app_url=mini_url)
+            edit_card(chat_id, msg_id, text, markup)
+            return
+
+        if op == "flip":
+            draft["kind"] = "event" if draft.get("kind") == "training" else "training"
+            with _diary_state_lock:
+                if draft_id in PENDING_DIARY_DRAFT:
+                    PENDING_DIARY_DRAFT[draft_id]["draft"] = draft
+                    PENDING_DIARY_DRAFT[draft_id]["created_at"] = time.time()
+            conflicts, suggested_time = diary_engine.detect_time_conflicts(
+                draft["date"], draft["start_time"], draft.get("duration_min"), exclude_id=draft.get("entry_id")
+            )
+            text, markup = diary_engine.get_diary_preview_card(draft_id, draft, conflicts, suggested_time)
+            edit_card(chat_id, msg_id, text, markup)
+            return
+
+        override_time = None
+        if op == "shift":
+            conflicts_now, override_time = diary_engine.detect_time_conflicts(
+                draft["date"], draft["start_time"], draft.get("duration_min"), exclude_id=draft.get("entry_id")
+            )
+            if not override_time:
+                with _diary_state_lock:
+                    PENDING_DIARY_DRAFT[draft_id] = rec
+                text, markup = diary_engine.get_diary_preview_card(draft_id, draft, conflicts_now, None)
+                edit_card(chat_id, msg_id, text, markup)
+                return
+
+        ok, item, conflicts, suggested_time = _commit_diary_draft(draft, override_time=override_time, force=(op == "force"))
+        if ok and item:
+            text, markup = diary_engine.get_diary_detail_card(item["id"], mini_app_url=mini_url)
+            edit_card(chat_id, msg_id, text, markup)
+            return
+
+        if conflicts:
+            with _diary_state_lock:
+                PENDING_DIARY_DRAFT[draft_id] = rec
+            text, markup = diary_engine.get_diary_preview_card(draft_id, draft, conflicts, suggested_time)
+            edit_card(chat_id, msg_id, text, markup)
+            return
+
+        text, markup = diary_engine.get_diary_day_card(draft.get("date") or diary_engine.today_iso(), mini_app_url=mini_url)
+        edit_card(chat_id, msg_id, text, markup)
+        return
+
+    text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
+    edit_card(chat_id, msg_id, text, markup)
 
 def setup_bot_commands():
     commands_list = [
         {"command": "start", "description": "Главное меню"},
         {"command": "menu", "description": "Панель управления"},
+        {"command": "diary", "description": "Ежедневник (Mini App и день)"},
+        {"command": "schedule", "description": "Расписание на сегодня"},
         {"command": "secretary", "description": "ИИ-Секретарь"},
-        {"command": "tasks", "description": "Задачи"},
-        {"command": "notes", "description": "Заметки"},
-        {"command": "reminders", "description": "Напоминания"},
-        {"command": "passwords", "description": "Пароли Vault"},
-        {"command": "mail", "description": "Почта"},
-        {"command": "briefing", "description": "Утренний брифинг"},
-        {"command": "evening", "description": "Вечерний отчет"},
-        {"command": "digest", "description": "Аудио-дайджест"},
-        {"command": "expenses", "description": "Учет расходов"},
-        {"command": "reviews", "description": "Отзывы Яндекс.Карт"},
+        {"command": "tasks", "description": "Задачи и дела"},
+        {"command": "notes", "description": "База заметок (3 папки)"},
+        {"command": "reminders", "description": "Умные напоминания"},
+        {"command": "passwords", "description": "Сейф паролей Vault"},
+        {"command": "mail", "description": "Почта Mail.ru"},
+        {"command": "work", "description": "Направление Работа"},
         {"command": "security", "description": "Кибер-Щит 24/7"},
         {"command": "pc", "description": "Управление ПК Linux"},
-        {"command": "backup", "description": "Создать резервную копию"}
+        {"command": "briefing", "description": "Сводка дня"}
     ]
     # Регистрация во всех скоупах и языках для гарантированного сброса кэша Telegram
     for scope_type in ["default", "all_private_chats"]:
@@ -2493,6 +3293,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             return
 
         # Любой вопрос от гостя (текст или голос) -> напрямую в ИИ-Секретарь
+        send_api_request("sendChatAction", {"chat_id": sender_chat_id, "action": "typing"})
         sec_text = process_secretary_request(text, user_id=sender_chat_id, user_name=user_name)
         send_api_request("sendMessage", {
             "chat_id": sender_chat_id,
@@ -2503,6 +3304,10 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         return
 
     # ==================== РЕЖИМ ВЛАДЕЛЬЦА (СЕРГЕЙ РОМАНОВ) ====================
+    cid = int(sender_chat_id)
+    if text.startswith("/"):
+        _clear_diary_pending(cid)
+
     # 0.00x КИБЕРБЕЗОПАСНОСТЬ & ЦЕНТР УПРАВЛЕНИЯ ПК (Умный фильтр триггеров)
     if text_lower in ["/security", "/sec", "/cyber", "киберзащита", "кибер-щит", "киберщит", "киберстраж", "центр защиты", "статус безопасности"]:
         send_api_request("sendMessage", {
@@ -2520,49 +3325,6 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             "parse_mode": "HTML",
             "reply_markup": get_pc_dashboard_markup()
         })
-        return
-
-    # 0.00y МОНИТОРИНГ ЛИМИТОВ ANTIGRAVITY (СОКРАТ + СИРЕНА)
-    if text_lower in ["/limits", "/лимиты", "лимиты", "квота", "лимиты антигравити", "сирена", "токены"]:
-        send_api_request("sendMessage", {
-            "chat_id": sender_chat_id,
-            "text": get_limits_dashboard_text(),
-            "parse_mode": "HTML",
-            "reply_markup": get_antigravity_limits_markup()
-        })
-        return
-
-    # 0.00a УТРЕННИЙ АУДИОПОДКАСТ / ДАЙДЖЕСТ (Tier-1 Voice Digest)
-    if text_lower in ["/digest", "/дайджест", "дайджест", "брифинг", "аудиодайджест", "утренний брифинг"]:
-        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": "<b>ИИ-Вектор генерирует утренний аудио-дайджест...</b>", "parse_mode": "HTML"})
-        try:
-            from morning_audio_digest import synthesize_audio_digest
-            voice_file = synthesize_audio_digest()
-            if voice_file and os.path.exists(voice_file):
-                send_telegram_voice(sender_chat_id, voice_file, caption="<b>Персональный утренний аудио-брифинг 2026</b>\n<i>Погода • Дороги • Финансы • Бокс ЦСЕ</i>")
-                try:
-                    os.remove(voice_file)
-                except Exception:
-                    pass
-            else:
-                send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": "[!] Не удалось синтезировать аудиофайл."})
-        except Exception as e:
-            send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": f"[!] Ошибка аудио-дайджеста: {e}"})
-        return
-
-    # 0.00b РАЗГОВОРНЫЙ RAG-АНАЛИТИК («Спроси Вектор»)
-    if text_lower.startswith(("спроси вектор", "вектор,", "вектор ")) or text_lower in ["/rag"]:
-        clean_prompt = re.sub(r"^(?:спроси вектор|вектор,?|/rag)\s*", "", text, flags=re.I).strip()
-        try:
-            from rag_knowledge_engine import query_rag_knowledge
-            rag_res = query_rag_knowledge(clean_prompt or "статус")
-            send_api_request("sendMessage", {
-                "chat_id": sender_chat_id,
-                "text": rag_res.get("text", "Нет данных"),
-                "parse_mode": "HTML"
-            })
-        except Exception as e:
-            send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": f"[!] Ошибка RAG-аналитика: {e}"})
         return
 
     # 0.00c ПОЛНОТЕКСТОВЫЙ ПОИСК ВНУТРИ ФАЙЛОВ И ДОКУМЕНТОВ (FTS5 / OCR)
@@ -2584,6 +3346,20 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         except Exception as oe:
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": f"[!] Ошибка поиска: {oe}"})
         return
+
+    # 0.00d ЕЖЕДНЕВНИК И ПЛАНИРОВЩИК (Плавающие тренировки и личные дела)
+    with _diary_state_lock:
+        has_diary_pending = (cid in PENDING_DIARY_INPUT or cid in PENDING_DIARY_MOVE)
+    other_prompt_active = (
+        cid in PENDING_TOMORROW_PLAN
+        or cid in PENDING_GLOBAL_SEARCH
+        or cid in PENDING_SEARCH_IN_CAT
+        or cid in QUICK_TARGET_CATEGORY
+        or cid in PENDING_NOTE_CATEGORY
+    )
+    if text_lower in ("/diary", "/planner", "/schedule") or (has_diary_pending and not text.startswith("/")) or not other_prompt_active:
+        if _handle_diary_text_input(cid, text, text_lower):
+            return
 
     # 0.000 ПРЯМЫЕ КОМАНДЫ УПРАВЛЕНИЯ ПК И ТЕРМИНАЛ LINUX (24/7)
     try:
@@ -2617,17 +3393,17 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
 
     # 0.01a МОНИТОРИНГ ОТЗЫВОВ ЯНДЕКС.КАРТ (/reviews, отзывы, яндекс отзывы, карты)
     if text_lower in ["/reviews", "/yandex", "/отзывы", "отзывы", "яндекс отзывы", "отзывы яндекс", "карты"]:
-        try:
-            from yandex_maps_guard import get_yandex_reviews_status_card
-            r_text, r_markup = get_yandex_reviews_status_card()
-            send_api_request("sendMessage", {
-                "chat_id": sender_chat_id,
-                "text": r_text,
-                "parse_mode": "HTML",
-                "reply_markup": r_markup
-            })
-        except Exception as e:
-            send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": f"[!] Ошибка карточки отзывов: {e}"})
+        r_text = (
+            "<b>ОТЗЫВЫ ЯНДЕКС.КАРТ BOXING LAB:</b>\n\n"
+            "Мониторинг отзывов зала бокса перенесен в профильный контур <b>Boxing Performance</b> (@Performance555_bot).\n\n"
+            "<i>Все спортивные модули и отзывы зала бокса работают в профильном боте.</i>"
+        )
+        send_api_request("sendMessage", {
+            "chat_id": sender_chat_id,
+            "text": r_text,
+            "parse_mode": "HTML",
+            "reply_markup": get_main_dashboard_markup()
+        })
         return
 
     # 0.01b ДОБАВЛЕНИЕ ЗАДАЧИ (/task, задача 1, задача 2, поставь задачу, добавь в задачи)
@@ -2669,7 +3445,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         if not task_lines:
             task_lines = [raw_body]
 
-        tomorrow_dt = datetime.datetime.now() + datetime.timedelta(days=1)
+        tomorrow_dt = datetime.now() + timedelta(days=1)
         tomorrow_iso = tomorrow_dt.strftime("%Y-%m-%d")
 
         added_tasks = []
@@ -2708,16 +3484,39 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         })
         return
 
-    # 0.01b РЕЖИМ ГЛОБАЛЬНОГО ПОИСКА (по клику на кнопку в меню или команде)
-    if (sender_chat_id in PENDING_GLOBAL_SEARCH and not text.startswith("/")) or text_lower.startswith(("/search", "/найти", "/find", "поиск ", "найди ")):
+    # 0.01b РЕЖИМ ГЛОБАЛЬНОГО СЕМАНТИЧЕСКОГО ПОИСКА
+    if text_lower in ["/search", "/поиск", "поиск"]:
+        PENDING_GLOBAL_SEARCH[sender_chat_id] = True
+        prompt_txt = (
+            "<b>ГЛОБАЛЬНЫЙ СЕМАНТИЧЕСКИЙ ПОИСК</b>\n\n"
+            "Задайте любой вопрос или ключевое слово в чат (текстом или надиктуйте голосом):\n\n"
+            "• <i>«Где пароль от почты?»</i>\n"
+            "• <i>«Найди заметку про договор»</i>\n"
+            "• <i>«Что решили по Котово?»</i>\n\n"
+            "<i>Поиск работает одновременно по Заметкам, Задачам и Сейфу Паролей.</i>"
+        )
+        send_api_request("sendMessage", {
+            "chat_id": sender_chat_id,
+            "text": prompt_txt,
+            "parse_mode": "HTML",
+            "reply_markup": {"inline_keyboard": [[{"text": "« В Главное Меню", "callback_data": "nav_main"}]]}
+        })
+        return
+
+    is_search_intent = (
+        (sender_chat_id in PENDING_GLOBAL_SEARCH and not text.startswith("/")) or
+        text_lower.startswith(("/search ", "/найти ", "/find ", "поиск ", "найди ", "поищи ", "где ", "какой пароль", "что решили", "вспомни ")) or
+        any(phrase in text_lower for phrase in ["где пароль", "пароль от", "найди заметку", "что решили по", "где лежит", "найди задачу"])
+    )
+    if is_search_intent:
         PENDING_GLOBAL_SEARCH.pop(sender_chat_id, None)
-        q = re.sub(r"^(?:/search|/найти|/find|поиск|найди)\s*", "", text, flags=re.I).strip()
+        q = re.sub(r"^(?:/search|/найти|/find|поиск|найди|поищи)\s*", "", text, flags=re.I).strip()
         if not q:
             q = text.strip()
         if q:
             results = search_all_ecosystem(q)
             card_text, card_markup = format_search_results_card(results)
-            active_id = ACTIVE_CARD_ID.get(sender_chat_id)
+            active_id = get_active_card(sender_chat_id)
             if active_id:
                 edit_card(sender_chat_id, active_id, card_text, card_markup)
             else:
@@ -2729,8 +3528,8 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
                 })
             return
 
-    # 0.01d УТРЕННИЙ ДАЙДЖЕСТ РУКОВОДИТЕЛЯ (/morning, /briefing, доброе утро, утренняя сводка)
-    if text_lower in ["/morning", "/briefing", "доброе утро", "утренняя сводка", "дайджест", "сводка дня", "план дня", "брифинг", "/брифинг", "утро", "/утро"]:
+    # 0.01d УТРЕННИЙ ФОКУС РУКОВОДИТЕЛЯ (/morning, /briefing, доброе утро, утренний фокус, фокус дня)
+    if text_lower in ["/morning", "/briefing", "/фокус", "утренний фокус", "фокус дня", "доброе утро", "утренняя сводка", "дайджест", "сводка дня", "план дня", "брифинг", "/брифинг", "утро", "/утро"]:
         b_text, b_markup = get_morning_briefing_card(user_name="Сергей")
         send_api_request("sendMessage", {
             "chat_id": sender_chat_id,
@@ -2754,95 +3553,32 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
     # 0.01e ПОЛНЫЙ БЭКАП ЭКОСИСТЕМЫ (/backup, бэкап, скачать бэкап, архив баз)
     if text_lower in ["/backup", "/бэкап", "бэкап", "скачать бэкап", "создай бэкап", "архив баз", "дамп базы"]:
         zip_file = create_full_system_backup_zip()
-        if os.path.exists(zip_file):
-            send_api_request("sendDocument", {
-                "chat_id": sender_chat_id,
-                "caption": "<b>Полный архив базы данных экосистемы ВЕКТОР + BOXING LAB</b>\n\nВключает: <code>tasks.json</code>, <code>notes.json</code>, <code>expenses.json</code>, <code>athletes_db.json</code>, <code>reminders.json</code>.",
-                "parse_mode": "HTML"
-            }, files={"document": (os.path.basename(zip_file), open(zip_file, "rb"), "application/zip")})
+        if zip_file and os.path.exists(zip_file):
+            try:
+                send_telegram_file(
+                    sender_chat_id,
+                    zip_file,
+                    caption="<b>Полный архив базы данных экосистемы ВЕКТОР + BOXING LAB</b>\n\nВключает: <code>tasks.json</code>, <code>notes.json</code>, <code>diary.json</code>, <code>athletes_db.json</code>, <code>reminders.json</code>."
+                )
+            finally:
+                try:
+                    os.remove(zip_file)
+                except Exception:
+                    pass
             return
-
-    # 0.01f УМНЫЙ УЧЕТ РАСХОДОВ (Голос/текст: "Дубовка купили краску 28500", "расход 15000 бетон Котово", "потратили 4500 на бензин")
-    exp_matched = False
-    exp_amt = None
-    exp_desc = ""
-    exp_target_obj = None
-
-    # Шаблон 1: объект в начале ("Дубовка, купили краску 28500", "Котово 45000 арматура")
-    m_obj_first = re.match(r"^(дубовка|котово|михайловка|серафимович|суровикино|фролово|краснослободск)[,\s]+(?:купили|расход|потратили|оплата|трата)?\s*(.+?)\s*(?:на\s+)?(\d+[\s\d]*(?:[\.,]\d+)?)\s*(?:тыс|руб|р|₽)?$", text, flags=re.I)
-    if not m_obj_first:
-        m_obj_first = re.match(r"^(дубовка|котово|михайловка|серафимович|суровикино|фролово|краснослободск)[,\s]+(?:купили|расход|потратили|оплата|трата)?\s*(\d+[\s\d]*(?:[\.,]\d+)?)\s*(?:тыс|руб|р|₽)?\s*(?:на\s+)?(.*)$", text, flags=re.I)
-        if m_obj_first:
-            exp_target_obj = m_obj_first.group(1).upper()
-            raw_amt = m_obj_first.group(2).replace(" ", "").replace(",", ".")
-            exp_amt = float(raw_amt)
-            if "тыс" in text.lower(): exp_amt *= 1000
-            exp_desc = m_obj_first.group(3).strip() or f"Расход по объекту {exp_target_obj}"
-            exp_matched = True
-    else:
-        exp_target_obj = m_obj_first.group(1).upper()
-        exp_desc = m_obj_first.group(2).strip() or f"Расход по объекту {exp_target_obj}"
-        raw_amt = m_obj_first.group(3).replace(" ", "").replace(",", ".")
-        exp_amt = float(raw_amt)
-        if "тыс" in text.lower(): exp_amt *= 1000
-        exp_matched = True
-
-    # Шаблон 2: глагол покупки ("купили краску на 28500", "потратили 4500 на бензин", "оплатили 15000 за арматуру Котово")
-    if not exp_matched:
-        m_verb_amt_first = re.match(r"^(?:купили|потратили|оплатили|взяли)\s+(?:на\s+|за\s+)?(\d+[\s\d]*(?:[\.,]\d+)?)\s*(?:тыс|руб|р|₽)?\s*(?:на\s+|за\s+)?(.*)$", text, flags=re.I)
-        if m_verb_amt_first:
-            raw_amt = m_verb_amt_first.group(1).replace(" ", "").replace(",", ".")
-            exp_amt = float(raw_amt)
-            if "тыс" in text.lower(): exp_amt *= 1000
-            exp_desc = m_verb_amt_first.group(2).strip() or "Расход"
-            exp_matched = True
-        else:
-            m_verb = re.match(r"^(?:купили|потратили|оплатили|взяли)\s+(.+?)\s+(?:на\s+|за\s+)?(\d+[\s\d]*(?:[\.,]\d+)?)\s*(?:тыс|руб|р|₽)?\s*(.*)$", text, flags=re.I)
-            if m_verb:
-                raw_amt = m_verb.group(2).replace(" ", "").replace(",", ".")
-                exp_amt = float(raw_amt)
-                if "тыс" in text.lower(): exp_amt *= 1000
-                exp_desc = (m_verb.group(1) + " " + m_verb.group(3)).strip()
-                exp_matched = True
-
-    # Шаблон 3: стандартный ("расход 15000 бетон Котово", "трата 4500 бензин")
-    if not exp_matched:
-        m_std = re.match(r"^(?:расход|трата|оплата|списание)\s+(\d+[\s\d]*(?:[\.,]\d+)?)\s*(?:тыс|руб|р|₽)?\s+(.+)$", text, flags=re.I)
-        if m_std:
-            raw_amt = m_std.group(1).replace(" ", "").replace(",", ".")
-            exp_amt = float(raw_amt)
-            if "тыс" in text.lower(): exp_amt *= 1000
-            exp_desc = m_std.group(2).strip()
-            exp_matched = True
-
-    if exp_matched and exp_amt and exp_amt > 0:
-        if not exp_target_obj:
-            t_low = (exp_desc + " " + text).lower()
-            from vector_tier1_engine import KNOWN_LOCATIONS
-            for obj in KNOWN_LOCATIONS:
-                if obj.lower() in t_low or obj[:5].lower() in t_low:
-                    exp_target_obj = obj
-                    break
-        final_obj = exp_target_obj or "Общий"
-        save_expense_entry(exp_amt, exp_desc, obj_name=final_obj)
-        from vector_tier1_engine import get_object_budget_hud
-        hud_txt, hud_mk = get_object_budget_hud(final_obj)
-        active_id = ACTIVE_CARD_ID.get(sender_chat_id)
-        if active_id:
-            edit_card(sender_chat_id, active_id, f"<b>РАСХОД ЗАФИКСИРОВАН: +{exp_amt:,.0f} ₽</b>\n\n{hud_txt}", hud_mk)
         else:
             send_api_request("sendMessage", {
                 "chat_id": sender_chat_id,
-                "text": f"<b>РАСХОД ЗАФИКСИРОВАН: +{exp_amt:,.0f} ₽</b>\n\n{hud_txt}",
-                "parse_mode": "HTML",
-                "reply_markup": hud_mk
+                "text": "<b>[!] Ошибка создания архива бэкапа.</b> Проверьте доступность диска.",
+                "parse_mode": "HTML"
             })
-        return
+            return
 
-    # 0.0 ПРЯМОЙ ЗАПРОС К ИИ-СЕКРЕТАРЮ (/gemini или /ai)
-    if text_lower.startswith(('/gemini', '/ai', 'gemini ', 'ии ', '/gpt', 'gpt ')):
-        prompt_query = re.sub(r'^(?:/gemini|/ai|gemini|ии|/gpt|gpt)\s*', '', text, flags=re.I).strip()
+    # 0.0 ПРЯМОЙ ЗАПРОС К ИИ-СЕКРЕТАРЮ (/ai, /gemini, ии..., спроси вектор...)
+    if text_lower.startswith(('/gemini', '/ai', 'gemini ', 'ии ', '/gpt', 'gpt ', '/rag', 'спроси вектор', 'вектор,', 'вектор ')):
+        prompt_query = re.sub(r'^(?:/gemini|/ai|gemini|ии|/gpt|gpt|/rag|спроси вектор|вектор,?)\s*', '', text, flags=re.I).strip()
         if prompt_query:
+            send_api_request("sendChatAction", {"chat_id": sender_chat_id, "action": "typing"})
             ans = process_secretary_request(prompt_query, user_id=sender_chat_id)
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": ans, "parse_mode": "HTML", "reply_markup": get_secretary_markup()})
             return
@@ -2853,7 +3589,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         FOLDER_SEARCH_RESULTS[sender_chat_id] = text.strip()
         NOTES_CATEGORY_STATE[sender_chat_id] = pending_search_cat
         NOTES_PAGE_STATE[sender_chat_id] = 1
-        active_id = ACTIVE_CARD_ID.get(sender_chat_id)
+        active_id = get_active_card(sender_chat_id)
         if active_id:
             edit_card(sender_chat_id, active_id, get_notes_text(sender_chat_id), get_notes_markup(sender_chat_id))
         else:
@@ -2885,7 +3621,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         })
         return
 
-    if text_lower in ["/start", "start", "/menu", "меню", "привет", "старт", "начать", "покажи меню"]:
+    if text_lower in ["/start", "start", "/menu", "меню", "в меню", "главное меню", "привет", "старт", "начать", "покажи меню"]:
         send_main_dashboard(sender_chat_id)
         return
     elif text_lower in ["/video", "видео", "видео анализ", "анализ видео", "бокс видео", "кружочек", "разбор боя"]:
@@ -2910,7 +3646,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         help_text = (
             "<b>СПРАВКА И ВОЗМОЖНОСТИ БОТА</b>\n\n"
             "<b>ВЕКТОР</b> — ваш персональный автономный ИИ-ассистент 2026:\n\n"
-            "<b>Сборка:</b> <code>#50 • v2.5.0 (GOLD MASTER // ЭТАЛОН)</code>\n"
+            "<b>Сборка:</b> <code>#51 • v2.5.1-beta (DIARY BETA)</code>\n"
             "<b>Эргономика:</b> Адаптировано под экраны смартфонов 6.1 дюйма\n"
             "<b>Статус:</b> 100% тестов пройдены, режим 24/7 активен\n\n"
             "• <b>Голосовое управление:</b> Отправляйте голосовые сообщения любой длины — бот мгновенно расшифрует их и разложит по нужным категориям.\n"
@@ -2926,9 +3662,6 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             "<i>Просто отправьте текст или надиктуйте голос в чат в любой момент!</i>"
         )
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": help_text, "parse_mode": "HTML", "reply_markup": get_main_dashboard_markup()})
-        return
-    elif text_lower == "/expenses":
-        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": get_expenses_text(), "parse_mode": "HTML", "reply_markup": get_back_button_markup()})
         return
     elif text_lower in ["/secretary", "/секретарь", "секретарь"]:
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": get_secretary_dashboard_text(), "parse_mode": "HTML", "reply_markup": get_secretary_markup()})
@@ -2962,38 +3695,6 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             "reply_markup": get_construction_objects_markup()
         })
         return
-    elif text_lower in ["/cleanup", "/чистка", "чистка чата", "очистить чат"]:
-        if sender_chat_id == AUTHORIZED_CHAT_ID:
-            send_api_request("sendMessage", {
-                "chat_id": sender_chat_id,
-                "text": "<b>БЕЗОПАСНАЯ ОЧИСТКА ЧАТА</b>\n\nСтарые сообщения удаляются. Главное меню остается на экране.",
-                "parse_mode": "HTML"
-            })
-            try:
-                from auto_chat_cleaner_and_sorter import run_chat_sort_and_cleanup
-                run_chat_sort_and_cleanup()
-            except Exception:
-                pass
-            send_main_dashboard(sender_chat_id)
-            return
-
-    # 0.0 СТРОЙКОНТРОЛЬ: ГОЛОСОВЫЕ И ТЕКСТОВЫЕ РАПОРТЫ С ОБЪЕКТА
-    is_construction_report = (
-        any(k in text_lower for k in ["победы 8", "школьная 6", "чапаева 1", "лаврова 6", "лаврова 11", "мира 149", "некрасова 26", "некрасова 1а", "котово", "михайловка", "краснослободск", "аоср", "акт скрытых работ", "стройконтроль", "парадигма"])
-        and any(w in text_lower for w in ["заменили", "смонтировали", "проложили", "уложили", "впаяли", "труб", "муфт", "кран", "тройник", "траверс", "утеплител", "грунт", "гнб", "бурен", "прокол", "отчет", "рапорт", "готовност", "приписк", "брак", "смет", "кс-2", "кс-3"])
-    )
-    if is_construction_report:
-        res = process_voice_or_text_construction_report(text)
-        send_api_request("sendMessage", {
-            "chat_id": sender_chat_id,
-            "text": res["text"],
-            "parse_mode": "HTML",
-            "reply_markup": get_construction_markup()
-        })
-        if res.get("docx_path") and os.path.exists(res["docx_path"]):
-            send_telegram_file(sender_chat_id, res["docx_path"], caption=f"<b>Официальный АОСР (РД 11-02-2006):</b> <code>{os.path.basename(res['docx_path'])}</code>")
-        return
-
     # Быстрый просмотр заметки по номеру ("1", "#1", "заметка 1", "открой 1", "покажи 1")
     match_view = re.match(r'^(?:заметка|открой|покажи|открыть|просмотр|номер|#)?\s*#?(\d+)$', text_lower)
     if match_view and not any(kw in text_lower for kw in ["удали", "замени", "допиши", "выполни", "готово", "стереть", "купи", "расход", "пароль"]):
@@ -3035,8 +3736,8 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
                             cfg["accounts"]["personal"]["app_password"] = clean_pwd
                         else:
                             cfg["accounts"]["personal"]["master_password"] = clean_pwd
-                        with open(cfg_path, "w", encoding="utf-8") as f:
-                            json.dump(cfg, f, ensure_ascii=False, indent=2)
+                        with locked(cfg_path):
+                            atomic_write_json(cfg_path, cfg)
                 except Exception:
                     pass
 
@@ -3049,6 +3750,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": res_text, "parse_mode": "HTML", "reply_markup": get_passwords_markup()})
             return
     if any(kw in text_lower for kw in ["погода", "часовой пояс", "время в", "градус", "билет", "поезд", "самолет", "самолёт", "такси", "рейс", "выжимка", "найди", "найти"]):
+        send_api_request("sendChatAction", {"chat_id": sender_chat_id, "action": "typing"})
         sec_text = process_secretary_request(text)
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": sec_text, "parse_mode": "HTML", "reply_markup": get_secretary_markup()})
         return
@@ -3105,9 +3807,15 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
     # 4. ОТМЕТКА О ВЫПОЛНЕНИИ ТЕКСТОМ ("выполнено 1", "готово 2")
     if any(kw in text_lower for kw in ["выполнено", "готово", "сделано", "чек"]) and re.search(r'\d+', text):
         nums = [int(n) for n in re.findall(r'\d+', text)]
+        updated_nums = []
         for n_id in nums:
-            toggle_note_status(n_id)
-        res_text = f"<b>Заметки #{', #'.join(map(str, nums))} обновлены!</b>"
+            res = toggle_note_status(n_id)
+            if res:
+                updated_nums.append(n_id)
+        if updated_nums:
+            res_text = f"<b>Статус задач/заметок #{', #'.join(map(str, updated_nums))} изменен!</b>"
+        else:
+            res_text = f"[!] Заметки/задачи с номерами #{', #'.join(map(str, nums))} не найдены."
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": res_text, "parse_mode": "HTML"})
         return
 
@@ -3122,6 +3830,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
     elif any(kw in text_lower for kw in ["очисти все заметки", "очистить все заметки", "удали все заметки", "очистить заметки"]):
         clear_all_notes()
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": "<b>Все заметки были успешно удалены!</b>", "parse_mode": "HTML"})
+        return
     elif any(kw in text_lower for kw in ["удали заметку", "удалить заметку", "стереть заметку", "удали заметки", "удалить заметки"]):
         nums = [int(n) for n in re.findall(r'\d+', text)]
         if nums:
@@ -3130,14 +3839,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         else:
             res_text = "[!] Укажите номера заметок, например: <code>Удали заметки 1, 2, 5</code>"
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": res_text, "parse_mode": "HTML"})
-
-    # 7. ФИНАНСЫ
-    elif re.match(r'^\d+\s+.+', text):
-        parts = text.split(maxsplit=1)
-        amount = int(parts[0])
-        category = parts[1]
-        new_total = save_expense(amount, category)
-        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": f"<b>Расход зафиксирован!</b>\n\n• Сумма: <b>{amount} руб</b>\n• Категория: <b>{category}</b>\n• Всего расходов: <b>{new_total} руб</b>", "parse_mode": "HTML"})
+        return
 
     # 6.5 УМНОЕ УДАЛЕНИЕ НАПОМИНАНИЙ
     elif any(kw in text_lower for kw in ["удали напоминание", "удалить напоминание", "стереть напоминание", "убрать напоминание", "сними напоминание"]):
@@ -3173,6 +3875,8 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
                 [{"text": "Все напоминания", "callback_data": "nav_remind"}, {"text": "« В Меню", "callback_data": "nav_main"}]
             ]
         }
+        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": confirm_text, "parse_mode": "HTML", "reply_markup": markup})
+        return
     # 8.0 УПРАВЛЕНИЕ ПАПКАМИ ОБЛАКА (Создать, переименовать, удалить)
     ok_folder, folder_msg = handle_cloud_folder_nlp(text)
     if ok_folder:
@@ -3253,12 +3957,23 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
 
         if target_cat:
             note_id = save_note(clean_note_text, note_type="голос" if is_voice else "текст", category=target_cat)
+            NOTES_CATEGORY_STATE[sender_chat_id] = target_cat
+            if is_voice:
+                parsed_exec = extract_executive_voice_summary_ai(clean_note_text)
+                parsed_exec["note_id"] = note_id
+                parsed_exec["category"] = target_cat
+                parsed_exec["raw_text"] = clean_note_text
+                PENDING_VOICE_TASKS[sender_chat_id] = parsed_exec
+                LAST_EXECUTIVE_SUMMARY[sender_chat_id] = parsed_exec
+                card_txt, card_mk = format_voice_action_card(parsed_exec)
+                send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": card_txt, "parse_mode": "HTML", "reply_markup": card_mk})
+                return
+
             confirm_text = (
                 f"<b>ЗАМЕТКА #{note_id} СОХРАНЕНА В ПАПКУ [{target_cat.upper()}]!</b>\n\n"
                 f"<code>{html.escape(clean_note_text)}</code>\n\n"
                 f"<i>Файл сохранен на диске: База_Заметок/{CATEGORY_DIR_MAP[target_cat].split('/')[-1]}/</i>"
             )
-            NOTES_CATEGORY_STATE[sender_chat_id] = target_cat
             note_markup = {
                 "inline_keyboard": [
                     [{"text": "Сделать задачей", "callback_data": f"note_to_task_{note_id}"}],
@@ -3290,12 +4005,26 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
 # 9. ВСЕ ОСТАЛЬНЫЕ ЗАПРОСЫ И ЗАДАЧИ -> НАПРЯМУЮ В ИИ-СЕКРЕТАРЬ / EXECUTIVE SUMMARY (TIER-1)
     elif text:
         if is_voice:
-            parsed_exec = parse_executive_voice_summary(text)
+            # 1. Сохраняем заметку на диск в Markdown и в notes.json
+            target_cat = classify_note_category(text) or "Общее"
+            note_id = save_note(text, note_type="голос", category=target_cat)
+            NOTES_CATEGORY_STATE[sender_chat_id] = target_cat
+
+            # 2. Извлекаем суть в 1 строку и Action Items через Gemini Flash
+            parsed_exec = extract_executive_voice_summary_ai(text)
+            parsed_exec["note_id"] = note_id
+            parsed_exec["category"] = target_cat
+            parsed_exec["raw_text"] = text
+
+            PENDING_VOICE_TASKS[sender_chat_id] = parsed_exec
             LAST_EXECUTIVE_SUMMARY[sender_chat_id] = parsed_exec
-            card_txt, card_mk = format_executive_summary_card(parsed_exec)
+
+            # 3. Интерактивная карточка с кнопками добавления поручений в tasks.json в 1 клик
+            card_txt, card_mk = format_voice_action_card(parsed_exec)
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": card_txt, "parse_mode": "HTML", "reply_markup": card_mk})
             return
         else:
+            send_api_request("sendChatAction", {"chat_id": sender_chat_id, "action": "typing"})
             sec_text = process_secretary_request(text)
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": sec_text, "parse_mode": "HTML", "reply_markup": get_secretary_markup()})
             return
@@ -3307,6 +4036,11 @@ def download_telegram_file(file_id, file_name):
     if not token or not file_id:
         return None
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    safe_name = sanitize_cloud_filename(file_name) if file_name else f"file_{int(time.time())}.dat"
+    safe_name = os.path.basename(str(safe_name)).strip()
+    if not safe_name:
+        safe_name = f"file_{int(time.time())}.dat"
+
     f_url = f"https://api.telegram.org/bot{token}/getFile?file_id={file_id}"
     try:
         req = urllib.request.Request(f_url)
@@ -3315,9 +4049,27 @@ def download_telegram_file(file_id, file_name):
             if res.get('ok'):
                 rel_path = res['result']['file_path']
                 dl_url = f"https://api.telegram.org/file/bot{token}/{rel_path}"
-                dest_path = os.path.join(DOWNLOAD_DIR, file_name)
-                urllib.request.urlretrieve(dl_url, dest_path)
-                return dest_path
+                dest_path = os.path.join(DOWNLOAD_DIR, safe_name)
+                if os.path.exists(dest_path):
+                    base_s, ext_s = os.path.splitext(safe_name)
+                    dest_path = os.path.join(DOWNLOAD_DIR, f"{base_s}_{int(time.time()*1000)}{ext_s}")
+
+                tmp_dest = f"{dest_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+                try:
+                    urllib.request.urlretrieve(dl_url, tmp_dest)
+                    if os.path.exists(tmp_dest):
+                        try:
+                            os.chmod(tmp_dest, 0o600)
+                        except Exception:
+                            pass
+                        os.replace(tmp_dest, dest_path)
+                    return dest_path
+                finally:
+                    if os.path.exists(tmp_dest):
+                        try:
+                            os.remove(tmp_dest)
+                        except Exception:
+                            pass
     except Exception as e:
         print(f"Ошибка загрузки файла из Telegram: {e}")
     return None
@@ -3344,7 +4096,7 @@ def process_single_update(update):
 
     user_name = msg.get("from", {}).get("first_name", "Пользователь")
     update_id = update.get("update_id", int(time.time()))
-    caption = msg.get("caption", "").strip()
+    caption = (msg.get("caption") or "").strip()
 
     # Rate-limit: не чаще 1 сообщения в 3 секунды (защита от спама и бана Telegram)
     with _msg_lock:
@@ -3383,7 +4135,7 @@ def process_single_update(update):
                 "parse_mode": "HTML"
             })
             return
-        raw_text = msg.get("text", caption).strip()
+        raw_text = (msg.get("text") or caption or "").strip()
         if raw_text:
             process_command_text(sender_chat_id, raw_text, is_voice=False, user_name=user_name)
         return
@@ -3393,18 +4145,42 @@ def process_single_update(update):
         v = msg["video"]
         file_id = v.get("file_id")
         file_name = v.get("file_name", f"video_{update_id}_{int(time.time())}.mp4")
-        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": "<b>ИИ-Вектор проводит биомеханический анализ видео...</b>", "parse_mode": "HTML"})
         dest_path = download_telegram_file(file_id, file_name)
         if dest_path:
-            report_text, cloud_entry, annotated_preview = process_video_upload(dest_path, file_name, caption_text=caption, is_video_note=False)
-            if annotated_preview and os.path.exists(annotated_preview):
-                send_telegram_photo(sender_chat_id, annotated_preview, caption="<b>Ключевой кадр биомеханики с наложением HUD</b>")
-            send_api_request("sendMessage", {
-                "chat_id": sender_chat_id,
-                "text": report_text,
-                "parse_mode": "HTML",
-                "reply_markup": get_video_markup()
-            })
+            explicit_cat, _ = detect_explicit_cloud_category(caption)
+            target_cat = explicit_cat or detect_category(caption or file_name)
+            c_entry = save_file_to_cloud(dest_path, file_name, category=target_cat)
+            tag = get_cloud_hashtag(target_cat)
+            target_chan = get_cloud_channel()
+            if target_chan:
+                post_cap = f"{tag} #видео\n<b>{html.escape(file_name)}</b>\n\n<i>Раздел: {target_cat}</i>"
+                res_chan = send_telegram_file(target_chan, dest_path, caption=post_cap)
+                if res_chan and res_chan.get("ok"):
+                    c_entry["msg_id"] = res_chan["result"]["message_id"]
+                    c_entry["channel"] = str(target_chan)
+                    save_cloud_index(load_cloud_index())
+
+            confirm_txt = (
+                f"<b>ВИДЕОФАЙЛ СОХРАНЕН В ОБЛАКО!</b>\n\n"
+                f"• Название: <b>{html.escape(file_name)}</b>\n"
+                f"• Папка: <b>{target_cat}</b> (хэштег: <code>{tag}</code>)\n"
+                f"• ID в Облаке: <b>#{c_entry['id']}</b>\n\n"
+                f"<i>Файл надежно зафиксирован в Личном Облаке на SSD.\nДля спортивного 3D-видеоанализа техники бокса используйте профильный бот @Performance555_bot.</i>"
+            )
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "1. Спорт", "callback_data": f"cloud_move_{c_entry['id']}_1_Спорт"},
+                        {"text": "2. Работа", "callback_data": f"cloud_move_{c_entry['id']}_2_Работа"},
+                        {"text": "3. Общее", "callback_data": f"cloud_move_{c_entry['id']}_3_Общее"}
+                    ],
+                    [
+                        {"text": f"Открыть #{c_entry['id']} в Облаке", "callback_data": f"cloud_file_{c_entry['id']}"},
+                        {"text": "« В Меню", "callback_data": "nav_main"}
+                    ]
+                ]
+            }
+            send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": confirm_txt, "parse_mode": "HTML", "reply_markup": markup})
         else:
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": "[!] Не удалось загрузить видеофайл с серверов Telegram."})
         return
@@ -3414,18 +4190,27 @@ def process_single_update(update):
         vn = msg["video_note"]
         file_id = vn.get("file_id")
         file_name = f"video_note_{update_id}_{int(time.time())}.mp4"
-        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": "<b>ИИ-Вектор проводит биомеханический анализ кружочка...</b>", "parse_mode": "HTML"})
         dest_path = download_telegram_file(file_id, file_name)
         if dest_path:
-            report_text, cloud_entry, annotated_preview = process_video_upload(dest_path, file_name, caption_text=caption, is_video_note=True)
-            if annotated_preview and os.path.exists(annotated_preview):
-                send_telegram_photo(sender_chat_id, annotated_preview, caption="<b>Ключевой кадр биомеханики с наложением HUD</b>")
-            send_api_request("sendMessage", {
-                "chat_id": sender_chat_id,
-                "text": report_text,
-                "parse_mode": "HTML",
-                "reply_markup": get_video_markup()
-            })
+            explicit_cat, _ = detect_explicit_cloud_category(caption)
+            target_cat = explicit_cat or detect_category(caption or file_name)
+            c_entry = save_file_to_cloud(dest_path, file_name, category=target_cat)
+            confirm_txt = (
+                f"<b>ВИДЕОСООБЩЕНИЕ СОХРАНЕНО В ОБЛАКО!</b>\n\n"
+                f"• Файл: <b>{html.escape(file_name)}</b>\n"
+                f"• Раздел: <b>{target_cat}</b>\n"
+                f"• ID в Облаке: <b>#{c_entry['id']}</b>\n\n"
+                f"<i>Файл сохранен в Личное Облако. Для видеоанализа техники ударов перешлите в @Performance555_bot.</i>"
+            )
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": f"Открыть #{c_entry['id']} в Облаке", "callback_data": f"cloud_file_{c_entry['id']}"},
+                        {"text": "« В Меню", "callback_data": "nav_main"}
+                    ]
+                ]
+            }
+            send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": confirm_txt, "parse_mode": "HTML", "reply_markup": markup})
         else:
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": "[!] Не удалось загрузить видеосообщение."})
         return
@@ -3442,14 +4227,14 @@ def process_single_update(update):
                 is_bodyfat_request = any(k in cap_lower for k in ["жир", "состав тела", "весогонк", "bodyfat", "антропометри", "вес ", "рост "]) or (len(re.findall(r'\b\d{2,3}\b', caption or "")) >= 2)
                 
                 if is_bodyfat_request:
-                    send_api_request("sendMessage", {
-                        "chat_id": sender_chat_id,
-                        "text": "<b>ИИ-ядро MediaPipe 3D проводит сканирование фигуры и расчет процента жира...</b>",
-                        "parse_mode": "HTML"
-                    })
                     try:
                         from body_fat_analyzer import BodyFatAnalyzer
                         analyzer = BodyFatAnalyzer()
+                        send_api_request("sendMessage", {
+                            "chat_id": sender_chat_id,
+                            "text": "<b>ИИ-ядро MediaPipe 3D проводит сканирование фигуры и расчет процента жира...</b>",
+                            "parse_mode": "HTML"
+                        })
                         
                         height_cm = 180.0
                         weight_kg = 80.0
@@ -3488,27 +4273,16 @@ def process_single_update(update):
                             else:
                                 send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": report_text, "parse_mode": "HTML"})
                             return
-                    except Exception as bfe:
-                        print(f"Ошибка анализа состава тела в Векторе: {bfe}")
-
-                is_receipt_request = any(k in cap_lower for k in ["чек", "накладн", "счет", "смета", "расход", "купил", "оплат", "кс-2", "материал", "стройбаз"])
-                if is_receipt_request:
-                    try:
-                        from invoice_ocr_parser import parse_invoice_text, format_invoice_card
-                        parsed = parse_invoice_text(caption or f"Чек со стройбазы {file_name}")
-                        card_text, card_markup = format_invoice_card(parsed)
+                    except Exception:
                         send_api_request("sendMessage", {
                             "chat_id": sender_chat_id,
-                            "text": card_text,
-                            "parse_mode": "HTML",
-                            "reply_markup": {"inline_keyboard": card_markup}
+                            "text": "<b>[Инфо] Анализ состава тела и спортивная антропометрия перенесены в @Performance555_bot.</b>\n<i>Фотография сохраняется в Ваше Личное Облако (раздел 1_Спорт)...</i>",
+                            "parse_mode": "HTML"
                         })
-                        return
-                    except Exception as ie:
-                        print(f"Ошибка распознавания чека: {ie}")
+
 
                 explicit_cat, _ = detect_explicit_cloud_category(caption)
-                target_cat = explicit_cat or detect_category(caption or file_name)
+                target_cat = explicit_cat or ("1_Спорт" if is_bodyfat_request else detect_category(caption or file_name))
                 c_entry = save_file_to_cloud(dest_path, file_name, category=target_cat)
                 try:
                     from cloud_ocr_search import index_file
@@ -3557,7 +4331,7 @@ def process_single_update(update):
         dest_path = download_telegram_file(file_id, file_name)
         if dest_path:
             explicit_c, _ = detect_explicit_cloud_category(caption)
-            target_cat = explicit_c or "Аудио & Совещания"
+            target_cat = explicit_c or detect_category(caption or file_name)
             c_entry = save_file_to_cloud(dest_path, file_name, category=target_cat)
             rec_text = None
             try:
@@ -3568,7 +4342,7 @@ def process_single_update(update):
             out_msg = (
                 f"<b>АУДИОФАЙЛ ЗАФИКСИРОВАН В ОБЛАКЕ!</b>\n\n"
                 f"• Название: <b>{html.escape(file_name)}</b>\n"
-                f"• Раздел: <code>{c_entry.get('category', 'Аудио & Совещания')}</code>\n"
+                f"• Раздел: <code>{c_entry.get('category', target_cat)}</code>\n"
                 f"• ID в Облаке: <b>#{c_entry['id']}</b>\n\n"
             )
             if rec_text:
@@ -3597,10 +4371,31 @@ def process_single_update(update):
         if dest_path:
             ext = os.path.splitext(file_name)[1].lower()
             if ext in [".mp4", ".mov", ".avi", ".mkv", ".webm"]:
-                report_text, cloud_entry, annotated_preview = process_video_upload(dest_path, file_name, caption_text=caption, is_video_note=False)
-                if annotated_preview and os.path.exists(annotated_preview):
-                    send_telegram_photo(sender_chat_id, annotated_preview, caption="<b>Ключевой кадр биомеханики с наложением HUD</b>")
-                send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": report_text, "parse_mode": "HTML", "reply_markup": get_video_markup()})
+                explicit_cat, _ = detect_explicit_cloud_category(caption)
+                target_cat = explicit_cat or detect_category(caption or file_name)
+                c_entry = save_file_to_cloud(dest_path, file_name, category=target_cat)
+                tag = get_cloud_hashtag(target_cat)
+                confirm_txt = (
+                    f"<b>ВИДЕОФАЙЛ СОХРАНЕН В ОБЛАКО!</b>\n\n"
+                    f"• Название: <b>{html.escape(file_name)}</b>\n"
+                    f"• Папка: <b>{target_cat}</b> (хэштег: <code>{tag}</code>)\n"
+                    f"• ID в Облаке: <b>#{c_entry['id']}</b>\n\n"
+                    f"<i>Файл зафиксирован в Личном Облаке как документ.</i>"
+                )
+                markup = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "1. Спорт", "callback_data": f"cloud_move_{c_entry['id']}_1_Спорт"},
+                            {"text": "2. Работа", "callback_data": f"cloud_move_{c_entry['id']}_2_Работа"},
+                            {"text": "3. Общее", "callback_data": f"cloud_move_{c_entry['id']}_3_Общее"}
+                        ],
+                        [
+                            {"text": f"Открыть #{c_entry['id']} в Облаке", "callback_data": f"cloud_file_{c_entry['id']}"},
+                            {"text": "« В Меню", "callback_data": "nav_main"}
+                        ]
+                    ]
+                }
+                send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": confirm_txt, "parse_mode": "HTML", "reply_markup": markup})
             elif ext in [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic"]:
                 explicit_cat, _ = detect_explicit_cloud_category(caption)
                 target_cat = explicit_cat or detect_category(caption or file_name)
@@ -3679,7 +4474,7 @@ def process_single_update(update):
         return
 
     # 7. ТЕКСТОВЫЕ СООБЩЕНИЯ
-    text = msg.get("text", "").strip() or caption
+    text = (msg.get("text") or caption or "").strip()
     if text:
         clean_header = re.sub(r'^[^\w\s\[]+', '', text).strip()
         if clean_header.startswith(("ВЕКТОР", "ИИ-", "ГЛОБАЛЬНЫЙ", "ОТЧЕТ ПО СТРОЙКОНТРОЛЮ", "ЕЖЕДНЕВНЫЙ", "ЗАМЕТКА #", "[Заметка #")):
