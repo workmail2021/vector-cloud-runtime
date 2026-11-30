@@ -3231,7 +3231,16 @@ def setup_bot_commands():
                 payload["language_code"] = lang
             send_api_request("setMyCommands", payload)
 
-    send_api_request("setChatMenuButton", {"menu_button": {"type": "commands"}})
+    send_api_request(
+        "setChatMenuButton",
+        {
+            "menu_button": {
+                "type": "web_app",
+                "text": "Ежедневник",
+                "web_app": {"url": get_diary_mini_app_url()},
+            }
+        },
+    )
 
     # Установка описания бота без эмодзи (экран "Что умеет этот бот?" до нажатия Start)
     desc = (
