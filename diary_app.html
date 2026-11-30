@@ -428,6 +428,7 @@
       border-color: var(--text);
     }
 
+    /* Bottom Sheet Modal */
     .modal-backdrop {
       position: fixed;
       inset: 0;
@@ -688,7 +689,7 @@
         </div>
       </div>
 
-      <label class="field-label">Длительность</label>
+      <label class="field-label">Длительность <span id="dur-custom-badge" style="color:var(--text);"></span></label>
       <div class="chips-row" id="dur-chips">
         <button type="button" class="chip" data-dur="30">30 мин</button>
         <button type="button" class="chip" data-dur="45">45 мин</button>
@@ -708,6 +709,8 @@
           <button type="button" class="btn-ghost" id="btn-shift-slot" style="display:none;"></button>
         </div>
       </div>
+
+      <div class="alert-banner" id="modal-error" style="display:none; margin:10px 0 0;"></div>
 
       <div class="modal-actions">
         <button type="button" class="btn-save" id="btn-save-entry">Сохранить в расписание</button>
@@ -742,6 +745,11 @@
       durationTouched: false,
       suggestedShift: null,
       hasConflict: false,
+      submitting: false,
+      deleteArmed: false,
+      deleteArmTimer: null,
+      loadSeq: 0,
+      conflictSeq: 0,
     };
 
     const MONTHS_GEN = ['', 'января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
@@ -769,10 +777,25 @@
         .replace(/'/g, '&#39;');
     }
 
+    function localTodayIso() {
+      const now = new Date();
+      const y = now.getFullYear();
+      const m = String(now.getMonth() + 1).padStart(2, '0');
+      const d = String(now.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+
     function addDaysIso(iso, delta) {
-      const [y, m, d] = iso.split('-').map(Number);
+      const base = (iso && /^\d{4}-\d{2}-\d{2}$/.test(iso)) ? iso : localTodayIso();
+      const [y, m, d] = base.split('-').map(Number);
       const dt = new Date(Date.UTC(y, m - 1, d + delta));
       return dt.toISOString().slice(0, 10);
+    }
+
+    function parseTimeMinutes(hhmm) {
+      if (!hhmm || typeof hhmm !== 'string' || !hhmm.includes(':')) return 0;
+      const [h, m] = hhmm.split(':').map(Number);
+      return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
     }
 
     function formatTimeRange(item) {
@@ -803,6 +826,31 @@
       el.style.display = 'block';
     }
 
+    function showModalError(msg) {
+      const el = document.getElementById('modal-error');
+      if (!el) return;
+      if (!msg) {
+        el.style.display = 'none';
+        el.textContent = '';
+        return;
+      }
+      el.textContent = msg;
+      el.style.display = 'block';
+    }
+
+    function resetDeleteButton() {
+      state.deleteArmed = false;
+      if (state.deleteArmTimer) {
+        clearTimeout(state.deleteArmTimer);
+        state.deleteArmTimer = null;
+      }
+      const btn = document.getElementById('btn-delete-entry');
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Удалить запись';
+      }
+    }
+
     async function apiFetch(url, options = {}) {
       const initData = tg && tg.initData ? tg.initData : '';
       const headers = Object.assign({}, options.headers || {}, {
@@ -811,26 +859,51 @@
       if (options.body && !headers['Content-Type']) {
         headers['Content-Type'] = 'application/json';
       }
-      const resp = await fetch(url, Object.assign({}, options, { headers }));
-      const data = await resp.json().catch(() => ({ ok: false, error: 'bad_response' }));
-      return { status: resp.status, data };
+      try {
+        const resp = await fetch(url, Object.assign({}, options, { headers }));
+        const data = await resp.json().catch(() => ({ ok: false, error: 'bad_response' }));
+        return { status: resp.status, data };
+      } catch (_) {
+        return { status: 0, data: { ok: false, error: 'network_error', message: 'Нет связи с сервером' } };
+      }
     }
 
     async function loadDiary() {
       showError('');
+      const reqSeq = ++state.loadSeq;
       const params = new URLSearchParams();
       if (state.selectedDate) params.set('date', state.selectedDate);
       if (state.weekStart) params.set('week_start', state.weekStart);
       params.set('kind', state.kindFilter);
 
       const { status, data } = await apiFetch(`/api/diary?${params.toString()}`);
+      if (reqSeq !== state.loadSeq) return;
       if (!data.ok) {
+        if (status === 400 && data.error === 'invalid_date') {
+          state.selectedDate = '';
+          state.weekStart = '';
+        }
         if (status === 401 || status === 403) {
           showError('Доступ разрешен только владельцу из Telegram Mini App (@vsr_guard_bot).');
+          document.getElementById('status-line').textContent = 'Нет авторизации';
+        } else if (status === 0 || data.error === 'network_error') {
+          showError('Нет связи с сервером. Повторите попытку через пару секунд.');
+          document.getElementById('status-line').textContent = 'Нет связи';
         } else {
           showError(`Ошибка загрузки расписания (${data.error || status}).`);
+          document.getElementById('status-line').textContent = 'Ошибка загрузки';
         }
-        document.getElementById('status-line').textContent = 'Нет авторизации';
+        if (!state.data) {
+          const container = document.getElementById('view-container');
+          container.innerHTML = `
+            <div class="empty-box">
+              <div>Не удалось загрузить расписание.</div>
+              <button type="button" class="btn-ghost" id="btn-retry-load" style="margin-top:12px;">Повторить загрузку</button>
+            </div>
+          `;
+          const retryBtn = document.getElementById('btn-retry-load');
+          if (retryBtn) retryBtn.addEventListener('click', loadDiary);
+        }
         return;
       }
 
@@ -907,12 +980,20 @@
       container.querySelectorAll('[data-toggle-id]').forEach(btn => {
         btn.addEventListener('click', async (ev) => {
           ev.stopPropagation();
+          if (btn.disabled) return;
+          btn.disabled = true;
           const id = btn.getAttribute('data-toggle-id');
           haptic('success');
-          await apiFetch('/api/diary/update', {
+          const { data } = await apiFetch('/api/diary/update', {
             method: 'POST',
             body: JSON.stringify({ id, toggle_done: true })
           });
+          if (!data || !data.ok) {
+            btn.disabled = false;
+            haptic('warn');
+            showError(`Не удалось обновить запись: ${(data && (data.message || data.error)) || 'ошибка сети'}`);
+            return;
+          }
           loadDiary();
         });
       });
@@ -945,22 +1026,38 @@
       `;
 
       const entries = day.entries || [];
+      const windows = day.free_windows || [];
       if (!entries.length) {
         html += `<div class="empty-box">На этот день записей пока нет.<br>Нажмите <b>+ ДОБАВИТЬ</b> или займите окно ниже.</div>`;
-      } else {
-        entries.forEach(item => {
-          html += buildEntryCardHtml(item, false);
-        });
-      }
-
-      if (day.free_windows && day.free_windows.length) {
-        day.free_windows.forEach(w => {
+        windows.forEach(w => {
           html += `
             <div class="free-gap" data-gap-start="${escHtml(w.start)}">
               <span>Свободное окно: ${escHtml(w.start)} - ${escHtml(w.end)} (${escHtml(formatMinsHuman(w.minutes))})</span>
               <span class="free-gap-cta">+ Занять</span>
             </div>
           `;
+        });
+      } else {
+        const timelineItems = [];
+        entries.forEach(item => {
+          timelineItems.push({ type: 'entry', sortMin: parseTimeMinutes(item.start_time), order: 0, item });
+        });
+        windows.forEach(w => {
+          timelineItems.push({ type: 'gap', sortMin: parseTimeMinutes(w.start), order: 1, w });
+        });
+        timelineItems.sort((a, b) => (a.sortMin - b.sortMin) || (a.order - b.order));
+        timelineItems.forEach(slot => {
+          if (slot.type === 'entry') {
+            html += buildEntryCardHtml(slot.item, false);
+          } else {
+            const w = slot.w;
+            html += `
+              <div class="free-gap" data-gap-start="${escHtml(w.start)}">
+                <span>Свободное окно: ${escHtml(w.start)} - ${escHtml(w.end)} (${escHtml(formatMinsHuman(w.minutes))})</span>
+                <span class="free-gap-cta">+ Занять</span>
+              </div>
+            `;
+          }
         });
       }
 
@@ -971,7 +1068,11 @@
       container.querySelectorAll('[data-gap-start]').forEach(gap => {
         gap.addEventListener('click', () => {
           haptic('light');
-          openCreateModal({ date: day.date, start_time: gap.getAttribute('data-gap-start') });
+          openCreateModal({
+            date: day.date,
+            start_time: gap.getAttribute('data-gap-start'),
+            kind: state.kindFilter === 'event' ? 'event' : 'training'
+          });
         });
       });
     }
@@ -1082,15 +1183,51 @@
 
     function syncDurationChips() {
       const valStr = state.formDuration == null ? '' : String(state.formDuration);
+      let matched = false;
       document.querySelectorAll('#dur-chips .chip').forEach(ch => {
-        ch.classList.toggle('active', ch.getAttribute('data-dur') === valStr);
+        const isMatch = ch.getAttribute('data-dur') === valStr;
+        if (isMatch) matched = true;
+        ch.classList.toggle('active', isMatch);
       });
+      const badge = document.getElementById('dur-custom-badge');
+      if (badge) {
+        badge.textContent = (!matched && state.formDuration != null) ? `(${state.formDuration} мин)` : '';
+      }
+    }
+
+    function renderConflictBox(hasConflict, conflicts, suggestedTime) {
+      const box = document.getElementById('conflict-box');
+      const list = document.getElementById('conflict-list');
+      const shiftBtn = document.getElementById('btn-shift-slot');
+      const forceBtn = document.getElementById('btn-force-entry');
+      if (hasConflict && Array.isArray(conflicts) && conflicts.length) {
+        state.hasConflict = true;
+        state.suggestedShift = suggestedTime || null;
+        list.innerHTML = conflicts.map(c =>
+          `<div>• ${escHtml(formatTimeRange(c))} [${c.kind === 'training' ? 'ТРЕН' : 'ДЕЛО'}] ${escHtml(c.title)}</div>`
+        ).join('');
+        if (suggestedTime) {
+          shiftBtn.textContent = `Сдвинуть на ${suggestedTime}`;
+          shiftBtn.style.display = 'inline-block';
+        } else {
+          shiftBtn.style.display = 'none';
+        }
+        box.style.display = 'block';
+        forceBtn.style.display = 'block';
+      } else {
+        state.hasConflict = false;
+        state.suggestedShift = null;
+        list.innerHTML = '';
+        box.style.display = 'none';
+        forceBtn.style.display = 'none';
+      }
     }
 
     async function checkConflictsLive() {
       const date = document.getElementById('inp-date').value;
       const start_time = document.getElementById('inp-time').value;
       if (!date || !start_time) return;
+      const reqSeq = ++state.conflictSeq;
 
       const { data } = await apiFetch('/api/diary/check', {
         method: 'POST',
@@ -1101,31 +1238,12 @@
           exclude_id: state.editingId
         })
       });
+      if (reqSeq !== state.conflictSeq) return;
 
-      const box = document.getElementById('conflict-box');
-      const list = document.getElementById('conflict-list');
-      const shiftBtn = document.getElementById('btn-shift-slot');
-      const forceBtn = document.getElementById('btn-force-entry');
-
-      if (data.ok && data.has_conflict) {
-        state.hasConflict = true;
-        state.suggestedShift = data.suggested_time;
-        list.innerHTML = data.conflicts.map(c =>
-          `<div>• ${escHtml(formatTimeRange(c))} [${c.kind === 'training' ? 'ТРЕН' : 'ДЕЛО'}] ${escHtml(c.title)}</div>`
-        ).join('');
-        if (data.suggested_time) {
-          shiftBtn.textContent = `Сдвинуть на ${data.suggested_time}`;
-          shiftBtn.style.display = 'inline-block';
-        } else {
-          shiftBtn.style.display = 'none';
-        }
-        box.style.display = 'block';
-        forceBtn.style.display = 'block';
-      } else {
-        state.hasConflict = false;
-        state.suggestedShift = null;
-        box.style.display = 'none';
-        forceBtn.style.display = 'none';
+      if (data && data.ok && data.has_conflict) {
+        renderConflictBox(true, data.conflicts, data.suggested_time);
+      } else if (data && data.ok) {
+        renderConflictBox(false, [], null);
       }
     }
 
@@ -1134,9 +1252,12 @@
       state.formKind = prefill.kind || 'training';
       state.formDuration = prefill.duration_min !== undefined ? prefill.duration_min : (state.formKind === 'training' ? 60 : 30);
       state.durationTouched = false;
+      state.submitting = false;
+      showModalError('');
+      resetDeleteButton();
       document.getElementById('modal-title').textContent = 'Новая запись';
       document.getElementById('inp-title').value = '';
-      document.getElementById('inp-date').value = prefill.date || state.selectedDate || state.today;
+      document.getElementById('inp-date').value = prefill.date || state.selectedDate || state.today || localTodayIso();
       document.getElementById('inp-time').value = prefill.start_time || '18:00';
       document.getElementById('inp-notes').value = '';
       document.getElementById('btn-delete-entry').style.display = 'none';
@@ -1151,6 +1272,9 @@
       state.formKind = item.kind || 'event';
       state.formDuration = item.duration_min;
       state.durationTouched = true;
+      state.submitting = false;
+      showModalError('');
+      resetDeleteButton();
       document.getElementById('modal-title').textContent = `Запись #${item.seq || ''}`;
       document.getElementById('inp-title').value = item.title || '';
       document.getElementById('inp-date').value = item.date;
@@ -1164,10 +1288,18 @@
     }
 
     function closeModal() {
+      state.submitting = false;
+      state.editingId = null;
+      state.conflictSeq++;
+      renderConflictBox(false, [], null);
+      showModalError('');
+      resetDeleteButton();
       document.getElementById('entry-modal').classList.remove('open');
     }
 
     async function submitEntry(force = false) {
+      if (state.submitting) return;
+      showModalError('');
       const title = document.getElementById('inp-title').value.trim();
       const date = document.getElementById('inp-date').value;
       const start_time = document.getElementById('inp-time').value;
@@ -1175,7 +1307,13 @@
 
       if (!title) {
         haptic('warn');
+        showModalError('Укажите название записи.');
         document.getElementById('inp-title').focus();
+        return;
+      }
+      if (!date || !start_time) {
+        haptic('warn');
+        showModalError('Укажите дату и время начала.');
         return;
       }
 
@@ -1192,19 +1330,34 @@
       const url = state.editingId ? '/api/diary/update' : '/api/diary';
       if (state.editingId) payload.id = state.editingId;
 
-      const { status, data } = await apiFetch(url, {
-        method: 'POST',
-        body: JSON.stringify(payload)
-      });
+      const saveBtn = document.getElementById('btn-save-entry');
+      const forceBtn = document.getElementById('btn-force-entry');
+      state.submitting = true;
+      if (saveBtn) saveBtn.disabled = true;
+      if (forceBtn) forceBtn.disabled = true;
 
-      if (status === 409 && data.error === 'time_conflict') {
+      let status = 0;
+      let data = null;
+      try {
+        ({ status, data } = await apiFetch(url, {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }));
+      } finally {
+        state.submitting = false;
+        if (saveBtn) saveBtn.disabled = false;
+        if (forceBtn) forceBtn.disabled = false;
+      }
+
+      if (status === 409 && data && data.error === 'time_conflict') {
         haptic('warn');
-        await checkConflictsLive();
+        state.conflictSeq++;
+        renderConflictBox(true, data.conflicts || [], data.suggested_time || null);
         return;
       }
-      if (!data.ok) {
-        showError(`Не удалось сохранить: ${data.message || data.error}`);
-        closeModal();
+      if (!data || !data.ok) {
+        haptic('warn');
+        showModalError(`Не удалось сохранить: ${(data && (data.message || data.error)) || 'ошибка сервера'}`);
         return;
       }
 
@@ -1215,6 +1368,7 @@
       loadDiary();
     }
 
+    // Bind static events
     document.getElementById('btn-open-add').addEventListener('click', () => {
       haptic('light');
       openCreateModal({ kind: state.kindFilter === 'event' ? 'event' : 'training' });
@@ -1245,21 +1399,21 @@
 
     document.getElementById('btn-prev-week').addEventListener('click', () => {
       haptic('light');
-      state.weekStart = addDaysIso(state.weekStart || state.today, -7);
+      state.weekStart = addDaysIso(state.weekStart || state.today || localTodayIso(), -7);
       state.selectedDate = state.weekStart;
       loadDiary();
     });
 
     document.getElementById('btn-next-week').addEventListener('click', () => {
       haptic('light');
-      state.weekStart = addDaysIso(state.weekStart || state.today, 7);
+      state.weekStart = addDaysIso(state.weekStart || state.today || localTodayIso(), 7);
       state.selectedDate = state.weekStart;
       loadDiary();
     });
 
     document.getElementById('btn-today').addEventListener('click', () => {
       haptic('light');
-      state.selectedDate = state.today || '';
+      state.selectedDate = '';
       state.weekStart = '';
       loadDiary();
     });
@@ -1291,22 +1445,19 @@
     });
 
     document.getElementById('qdate-today').addEventListener('click', () => {
-      if (state.today) {
-        document.getElementById('inp-date').value = state.today;
-        checkConflictsLive();
-      }
+      const baseToday = state.today || localTodayIso();
+      document.getElementById('inp-date').value = baseToday;
+      checkConflictsLive();
     });
     document.getElementById('qdate-tomorrow').addEventListener('click', () => {
-      if (state.today) {
-        document.getElementById('inp-date').value = addDaysIso(state.today, 1);
-        checkConflictsLive();
-      }
+      const baseToday = state.today || localTodayIso();
+      document.getElementById('inp-date').value = addDaysIso(baseToday, 1);
+      checkConflictsLive();
     });
     document.getElementById('qdate-after').addEventListener('click', () => {
-      if (state.today) {
-        document.getElementById('inp-date').value = addDaysIso(state.today, 2);
-        checkConflictsLive();
-      }
+      const baseToday = state.today || localTodayIso();
+      document.getElementById('inp-date').value = addDaysIso(baseToday, 2);
+      checkConflictsLive();
     });
 
     document.getElementById('inp-date').addEventListener('change', checkConflictsLive);
@@ -1324,17 +1475,69 @@
     document.getElementById('btn-force-entry').addEventListener('click', () => submitEntry(true));
 
     document.getElementById('btn-delete-entry').addEventListener('click', async () => {
-      if (!state.editingId) return;
-      const { data } = await apiFetch('/api/diary/delete', {
-        method: 'POST',
-        body: JSON.stringify({ id: state.editingId })
-      });
-      if (data.ok) {
+      if (!state.editingId || state.submitting) return;
+      const delBtn = document.getElementById('btn-delete-entry');
+      if (!state.deleteArmed) {
+        state.deleteArmed = true;
+        delBtn.textContent = 'Нажмите еще раз для удаления';
+        haptic('warn');
+        if (state.deleteArmTimer) clearTimeout(state.deleteArmTimer);
+        state.deleteArmTimer = setTimeout(() => {
+          resetDeleteButton();
+        }, 4000);
+        return;
+      }
+      const targetId = state.editingId;
+      resetDeleteButton();
+      state.submitting = true;
+      delBtn.disabled = true;
+      let data = null;
+      try {
+        ({ data } = await apiFetch('/api/diary/delete', {
+          method: 'POST',
+          body: JSON.stringify({ id: targetId })
+        }));
+      } finally {
+        state.submitting = false;
+        delBtn.disabled = false;
+      }
+      if (data && data.ok) {
         haptic('success');
         closeModal();
         loadDiary();
+      } else {
+        haptic('warn');
+        showModalError(`Не удалось удалить: ${(data && (data.message || data.error)) || 'ошибка сервера'}`);
       }
     });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && document.getElementById('entry-modal').classList.contains('open')) {
+        closeModal();
+      }
+    });
+
+    function isValidIsoDate(iso) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(iso || '')) return false;
+      const [y, m, d] = iso.split('-').map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, d));
+      return dt.getUTCFullYear() === y && (dt.getUTCMonth() + 1) === m && dt.getUTCDate() === d;
+    }
+
+    (function initInitialDateFromParams() {
+      try {
+        const qp = new URLSearchParams(window.location.search);
+        let initDate = qp.get('date') || '';
+        const startParam = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) ? String(tg.initDataUnsafe.start_param) : '';
+        if (!initDate && startParam) {
+          const m = startParam.match(/(\d{4}-\d{2}-\d{2})/);
+          if (m) initDate = m[1];
+        }
+        if (isValidIsoDate(initDate)) {
+          state.selectedDate = initDate;
+        }
+      } catch (_) {}
+    })();
 
     loadDiary();
   </script>

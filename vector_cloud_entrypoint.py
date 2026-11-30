@@ -16,6 +16,7 @@ import json
 import hmac
 import threading
 import urllib.parse
+import urllib.request
 from collections import defaultdict
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 
@@ -33,30 +34,41 @@ REDIS_CLIENT = None
 if REDIS_URL:
     try:
         import redis
-        REDIS_CLIENT = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+        REDIS_CLIENT = redis.Redis.from_url(
+            REDIS_URL,
+            decode_responses=True,
+            socket_timeout=5,
+            socket_connect_timeout=5,
+        )
         print("[+] [REDIS] Успешное подключение к облачному хранилищу данных!")
-        # Авто-восстановление notes.json из Redis при холодном старте контейнера
+    except Exception as re_err:
+        print(f"[!] [REDIS ERROR] Не удалось подключиться к Redis: {re_err}")
+
+if REDIS_CLIENT:
+    # Авто-восстановление notes.json из Redis при холодном старте контейнера
+    try:
         notes_f = os.path.join(BASE_DIR, "notes.json")
         if (not os.path.exists(notes_f) or os.path.getsize(notes_f) < 5):
             saved_notes = REDIS_CLIENT.get("vector:notes")
             if saved_notes:
                 with open(notes_f, "w", encoding="utf-8") as nf:
                     nf.write(saved_notes)
-                print(f"[+] [REDIS] Восстановлены заметки из Redis хранилища!")
-        # Авто-восстановление diary.json из Redis при холодном старте контейнера
-        diary_f = os.path.join(BASE_DIR, "diary.json")
-        if (not os.path.exists(diary_f) or os.path.getsize(diary_f) < 5):
-            saved_diary = REDIS_CLIENT.get("vector:diary")
-            if saved_diary:
-                with open(diary_f, "w", encoding="utf-8") as df:
-                    df.write(saved_diary)
                 try:
-                    os.chmod(diary_f, 0o600)
+                    os.chmod(notes_f, 0o600)
                 except OSError:
                     pass
-                print("[+] [REDIS] Восстановлен ежедневник из Redis хранилища!")
-    except Exception as re_err:
-        print(f"[!] [REDIS ERROR] Не удалось подключиться к Redis: {re_err}")
+                print(f"[+] [REDIS] Восстановлены заметки из Redis хранилища!")
+    except Exception as ne_err:
+        print(f"[!] [REDIS NOTES RESTORE ERROR] {ne_err}")
+
+    # Авто-восстановление и merge diary.json из Redis при холодном старте контейнера
+    try:
+        diary_f = os.path.join(BASE_DIR, "diary.json")
+        restored = diary_web_server.restore_diary_from_redis(REDIS_CLIENT, diary_path=diary_f)
+        if restored is not None:
+            print(f"[+] [REDIS] Ежедневник синхронизирован из Redis ({len(restored.get('entries', []))} зап.)!")
+    except Exception as de_err:
+        print(f"[!] [REDIS DIARY RESTORE ERROR] {de_err}")
 
 
 class SlidingWindowRateLimiter:
@@ -70,7 +82,10 @@ class SlidingWindowRateLimiter:
         now = time.time()
         with self.lock:
             valid_times = [t for t in self.history[client_ip] if now - t < self.window]
-            self.history[client_ip] = valid_times
+            if not valid_times:
+                self.history.pop(client_ip, None)
+            else:
+                self.history[client_ip] = valid_times
             if len(valid_times) >= self.max_requests:
                 earliest = valid_times[0] if valid_times else now
                 retry_after = max(1, int(self.window - (now - earliest)))
@@ -78,7 +93,7 @@ class SlidingWindowRateLimiter:
             self.history[client_ip].append(now)
             return True, 0
 
-general_limiter = SlidingWindowRateLimiter(window_seconds=60, max_requests=60)
+general_limiter = SlidingWindowRateLimiter(window_seconds=60, max_requests=120)
 sync_limiter = SlidingWindowRateLimiter(window_seconds=60, max_requests=20)
 
 class VectorCloudHandler(SimpleHTTPRequestHandler):
@@ -229,6 +244,10 @@ class VectorCloudHandler(SimpleHTTPRequestHandler):
                 notes_file = os.path.join(BASE_DIR, "notes.json")
                 with open(notes_file, "w", encoding="utf-8") as f:
                     json.dump(notes_data, f, ensure_ascii=False, indent=2)
+                try:
+                    os.chmod(notes_file, 0o600)
+                except OSError:
+                    pass
                 if REDIS_CLIENT:
                     try:
                         REDIS_CLIENT.set("vector:notes", json.dumps(notes_data, ensure_ascii=False))

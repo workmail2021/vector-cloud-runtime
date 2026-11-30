@@ -96,7 +96,7 @@ def validate_date_str(value: str) -> str:
     if not isinstance(value, str):
         raise DiaryValidationError("invalid_date", "Дата должна быть строкой YYYY-MM-DD")
     raw = value.strip()
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw):
         raise DiaryValidationError("invalid_date", "Некорректный формат даты (ожидается YYYY-MM-DD)")
     try:
         datetime.date.fromisoformat(raw)
@@ -109,7 +109,7 @@ def validate_time_str(value: str) -> str:
     if not isinstance(value, str):
         raise DiaryValidationError("invalid_time", "Время должно быть строкой HH:MM")
     raw = value.strip()
-    m = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+    m = re.fullmatch(r"([0-9]{1,2}):([0-9]{2})", raw)
     if not m:
         raise DiaryValidationError("invalid_time", "Некорректный формат времени (ожидается HH:MM)")
     hh, mm = int(m.group(1)), int(m.group(2))
@@ -163,6 +163,8 @@ def validate_duration(value) -> int | None:
         return None
     if isinstance(value, bool):
         raise DiaryValidationError("invalid_duration", "Длительность должна быть числом минут")
+    if isinstance(value, float) and not value.is_integer():
+        raise DiaryValidationError("invalid_duration", "Длительность должна быть целым числом минут")
     try:
         num = int(value)
     except (TypeError, ValueError) as exc:
@@ -207,6 +209,45 @@ def _new_entry_id() -> str:
     return f"e_{int(time.time() * 1000)}_{secrets.token_hex(3)}"
 
 
+def _parse_ts_epoch(ts_str: str) -> float:
+    s = str(ts_str or "").strip()
+    if not s:
+        return 0.0
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=LOCAL_TZ)
+    return dt.timestamp()
+
+
+def _safe_date_or_today(value) -> str:
+    try:
+        return validate_date_str(str(value or ""))
+    except DiaryValidationError:
+        return today_iso()
+
+
+def _safe_time_or_default(value) -> str:
+    try:
+        return validate_time_str(str(value or ""))
+    except DiaryValidationError:
+        return "09:00"
+
+
+def _safe_duration_or_none(value) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    try:
+        num = validate_duration(value)
+        return num
+    except DiaryValidationError:
+        return None
+
+
 def _normalize_store(raw) -> dict:
     if not isinstance(raw, dict):
         return _default_store()
@@ -216,33 +257,44 @@ def _normalize_store(raw) -> dict:
     deleted = raw.get("deleted")
     if not isinstance(deleted, dict):
         deleted = {}
-    clean_entries = []
+    clean_deleted = {str(k).strip(): str(v or "").strip() for k, v in deleted.items() if str(k or "").strip()}
+    by_id = {}
     max_seq = 0
     for item in entries:
         if not isinstance(item, dict):
             continue
         eid = str(item.get("id") or "").strip()
-        if not eid or eid in deleted:
+        if not eid or eid in clean_deleted:
             continue
         seq_raw = item.get("seq")
         seq = int(seq_raw) if isinstance(seq_raw, int) and not isinstance(seq_raw, bool) and seq_raw > 0 else 0
         if seq > max_seq:
             max_seq = seq
-        clean_entries.append({
+        clean_title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()[:MAX_TITLE_LEN] or "Запись"
+        clean_notes = re.sub(r"\s+", " ", str(item.get("notes") or "")).strip()[:MAX_NOTES_LEN]
+        norm_item = {
             "id": eid,
             "seq": seq,
             "kind": item.get("kind") if item.get("kind") in VALID_KINDS else "event",
-            "title": str(item.get("title") or "Запись").strip()[:MAX_TITLE_LEN] or "Запись",
-            "date": str(item.get("date") or today_iso()),
-            "start_time": str(item.get("start_time") or "09:00"),
-            "duration_min": item.get("duration_min") if (
-                isinstance(item.get("duration_min"), int) and not isinstance(item.get("duration_min"), bool)
-            ) else None,
+            "title": clean_title,
+            "date": _safe_date_or_today(item.get("date")),
+            "start_time": _safe_time_or_default(item.get("start_time")),
+            "duration_min": _safe_duration_or_none(item.get("duration_min")),
             "status": item.get("status") if item.get("status") in VALID_STATUSES else "planned",
-            "notes": str(item.get("notes") or "")[:MAX_NOTES_LEN],
+            "notes": clean_notes,
             "created_at": str(item.get("created_at") or ""),
             "updated_at": str(item.get("updated_at") or ""),
-        })
+        }
+        prev = by_id.get(eid)
+        if not prev:
+            by_id[eid] = norm_item
+        else:
+            cur_ep = _parse_ts_epoch(norm_item["updated_at"] or norm_item["created_at"])
+            prev_ep = _parse_ts_epoch(prev["updated_at"] or prev["created_at"])
+            if cur_ep >= prev_ep:
+                by_id[eid] = norm_item
+
+    clean_entries = list(by_id.values())
     next_seq_raw = raw.get("next_seq")
     next_seq = int(next_seq_raw) if isinstance(next_seq_raw, int) and not isinstance(next_seq_raw, bool) else 1
     if next_seq <= max_seq:
@@ -255,7 +307,7 @@ def _normalize_store(raw) -> dict:
         "version": 1,
         "next_seq": next_seq,
         "entries": clean_entries,
-        "deleted": {str(k): str(v) for k, v in deleted.items() if k},
+        "deleted": clean_deleted,
     }
 
 
@@ -263,8 +315,10 @@ def _prune_old_tombstones(store: dict):
     deleted = store.get("deleted", {})
     if not deleted:
         return
-    cutoff = (now_local() - datetime.timedelta(days=TOMBSTONE_MAX_AGE_DAYS)).isoformat(timespec="seconds")
-    store["deleted"] = {k: v for k, v in deleted.items() if str(v) >= cutoff}
+    cutoff_epoch = (
+        now_local().replace(tzinfo=LOCAL_TZ) - datetime.timedelta(days=TOMBSTONE_MAX_AGE_DAYS)
+    ).timestamp()
+    store["deleted"] = {k: v for k, v in deleted.items() if _parse_ts_epoch(str(v)) >= cutoff_epoch}
 
 
 def load_store(path: str | None = None) -> dict:
@@ -312,20 +366,25 @@ def find_conflicts_in_entries(
     target_time = validate_time_str(start_time)
     target_dur = validate_duration(duration_min)
     s_new = _time_to_min(target_time)
+    prev_date = (datetime.date.fromisoformat(target_date) - datetime.timedelta(days=1)).isoformat()
 
     conflicts = []
     for item in entries:
         if exclude_id and str(item.get("id")) == str(exclude_id):
             continue
-        if item.get("date") != target_date:
-            continue
         if item.get("status", "planned") != "planned":
             continue
+        item_date = item.get("date")
         s_ex = _time_to_min(item.get("start_time", "00:00"))
         d_ex = item.get("duration_min")
-        if _intervals_conflict(s_new, target_dur, s_ex, d_ex):
-            conflicts.append(item)
-    conflicts.sort(key=lambda x: x.get("start_time", "00:00"))
+        if item_date == target_date:
+            if _intervals_conflict(s_new, target_dur, s_ex, d_ex):
+                conflicts.append(item)
+        elif item_date == prev_date and d_ex is not None and (s_ex + d_ex) > 24 * 60:
+            spill_dur = (s_ex + d_ex) - 24 * 60
+            if _intervals_conflict(s_new, target_dur, 0, spill_dur):
+                conflicts.append(item)
+    conflicts.sort(key=lambda x: (x.get("date", ""), x.get("start_time", "00:00")))
     return conflicts
 
 
@@ -607,9 +666,15 @@ def get_day_schedule(date_str: str | None = None, kind_filter: str = "all", path
     }
 
 
-def get_week_schedule(start_date_str: str | None = None, kind_filter: str = "all", path: str | None = None) -> dict:
+def get_week_schedule(
+    start_date_str: str | None = None,
+    kind_filter: str = "all",
+    path: str | None = None,
+    align_monday: bool = True,
+) -> dict:
     if start_date_str:
-        start_d = datetime.date.fromisoformat(validate_date_str(start_date_str))
+        anchor_d = datetime.date.fromisoformat(validate_date_str(start_date_str))
+        start_d = (anchor_d - datetime.timedelta(days=anchor_d.weekday())) if align_monday else anchor_d
     else:
         t = now_local().date()
         start_d = t - datetime.timedelta(days=t.weekday())
@@ -662,18 +727,26 @@ def merge_stores(local_store: dict, remote_store: dict) -> dict:
     merged_deleted = {}
     for src_del in (loc.get("deleted", {}), rem.get("deleted", {})):
         for eid, ts in src_del.items():
-            prev = merged_deleted.get(eid, "")
-            if str(ts) > prev:
-                merged_deleted[eid] = str(ts)
+            ts_str = str(ts or "")
+            prev = merged_deleted.get(eid)
+            if prev is None:
+                merged_deleted[eid] = ts_str
+            else:
+                ts_ep = _parse_ts_epoch(ts_str)
+                prev_ep = _parse_ts_epoch(prev)
+                if ts_ep > prev_ep or (ts_ep == prev_ep and ts_str > prev):
+                    merged_deleted[eid] = ts_str
 
     by_id = {}
     for item in loc["entries"] + rem["entries"]:
         eid = item["id"]
         del_ts = merged_deleted.get(eid)
         item_ts = str(item.get("updated_at") or item.get("created_at") or "")
-        if del_ts and del_ts >= item_ts:
-            continue
-        if del_ts and item_ts > del_ts:
+        item_ep = _parse_ts_epoch(item_ts)
+        if del_ts is not None:
+            del_ep = _parse_ts_epoch(del_ts)
+            if del_ep >= item_ep:
+                continue
             merged_deleted.pop(eid, None)
 
         existing = by_id.get(eid)
@@ -681,7 +754,8 @@ def merge_stores(local_store: dict, remote_store: dict) -> dict:
             by_id[eid] = dict(item)
         else:
             ex_ts = str(existing.get("updated_at") or existing.get("created_at") or "")
-            if item_ts > ex_ts:
+            ex_ep = _parse_ts_epoch(ex_ts)
+            if item_ep > ex_ep or (item_ep == ex_ep and item_ts > ex_ts):
                 by_id[eid] = dict(item)
 
     merged_entries = _sort_entries(list(by_id.values()))
@@ -708,14 +782,27 @@ def merge_stores(local_store: dict, remote_store: dict) -> dict:
     return res
 
 
-def parse_diary_text(raw_text: str, default_kind: str | None = None, now_dt: datetime.datetime | None = None) -> dict:
+_TRAINING_MARKER_RE = re.compile(
+    r"(?:трениров\w*|плавающ\w*|спарринг\w*|персоналк\w*|индивидуалк\w*|"
+    r"\bофп\b|\bсфп\b|\bна\s+лапах\b|\bлапы\b|\bбокс\w*|\b(?:в\s+)?зал[аеу]?\b|"
+    r"\bмешок\b|\bмешк[еау]\b|разминк\w*)",
+    re.IGNORECASE,
+)
+
+
+def parse_diary_text(
+    raw_text: str,
+    default_kind: str | None = None,
+    now_dt: datetime.datetime | None = None,
+    default_date: str | None = None,
+) -> dict:
     """
     Парсер естественного текста/голоса в структуру ежедневника:
     - Тип ('training' | 'event')
-    - Дата (сегодня, завтра, послезавтра, дни недели, ДД.ММ[.ГГГГ], '3 декабря', '20 числа')
-    - Время начала ('18:30', '18.30', 'в 2 часа', '18:00-19:30')
+    - Дата (сегодня, завтра, послезавтра, дни недели, YYYY-MM-DD, ДД.ММ[.ГГГГ], '3 декабря', '20 числа')
+    - Время начала ('18:30', '18.30', 'в 2 часа', 'в 7 часов вечера', '18:00-19:30')
     - Длительность ('на час', 'полтора часа', '45 мин', '90 минут', '2 часа')
-    - Очищенное название события
+    - Очищенное название события и флаги явного указания полей
     """
     text = re.sub(r"\s+", " ", str(raw_text or "")).strip()
     if not text:
@@ -725,25 +812,33 @@ def parse_diary_text(raw_text: str, default_kind: str | None = None, now_dt: dat
     lower_orig = text.lower()
     clean = text
 
-    training_markers = (
-        "трениров", "плавающ", "спарринг", "персоналк", "индивидуалк",
-        "офп", "сфп", "на лапах", "лапы", "бокс", "зал", "мешок", "разминк"
-    )
-    if any(m in lower_orig for m in training_markers):
+    # 1. Определение типа
+    if re.match(r"^(?:добавь|запиши|поставь|внеси|создай|запланируй)\s+(?:новое\s+)?(?:дело|встречу|событие)\b", lower_orig):
+        kind = "event"
+    elif re.match(r"^(?:добавь|запиши|поставь|внеси|создай|запланируй)\s+(?:новую\s+)?(?:плавающую\s+)?тренировк", lower_orig):
+        kind = "training"
+    elif _TRAINING_MARKER_RE.search(lower_orig):
         kind = "training"
     elif default_kind in VALID_KINDS:
         kind = default_kind
     else:
         kind = "event"
 
+    # Срезаем стартовые маркеры команд ('добавь в ежедневник', 'запиши тренировку', 'добавь дело')
     clean = re.sub(
-        r"^(?:(?:добавь|запиши|поставь|внеси|создай)\s+)?(?:(?:в\s+)?(?:ежедневник|расписание|планировщик)\s*:?\s*)?",
+        r"^(?:(?:добавь|запиши|поставь|внеси|создай|запланируй)\s+)?(?:в\s+)?(?:ежедневник|расписание|планировщик)\s*:?\s*",
         "",
         clean,
         flags=re.IGNORECASE,
     ).strip()
     clean = re.sub(
-        r"^(?:(?:нов(?:ую|ое)\s+)?(?:плавающ(?:ая|ую|ей)\s+)?(?:тренировк[ауе]?|дел[оа]|событи[ея])(?=\s|$|:)\s*:?\s*)?",
+        r"^(?:(?:добавь|запиши|поставь|внеси|создай|запланируй)\s+)?(?:нов(?:ую|ое)\s+)?(?:плавающ(?:ая|ую|ей)\s+)?(?:тренировк[ауе]?|дел[оа]|событи[ея])(?=\s|$|:)\s*:?\s*",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    ).strip()
+    clean = re.sub(
+        r"^(?:добавь|запиши|поставь|внеси|создай|запланируй)\s+(?=встреч[уае]\b)",
         "",
         clean,
         flags=re.IGNORECASE,
@@ -753,17 +848,25 @@ def parse_diary_text(raw_text: str, default_kind: str | None = None, now_dt: dat
     parsed_time = None
     parsed_dur = None
 
-    m_range = re.search(r"\b(?:с\s+)?(\d{1,2})[:.](\d{2})\s*[-—до]+\s*(\d{1,2})[:.](\d{2})\b", clean, flags=re.I)
+    # 2. Длительность из диапазона '18:00-19:30', 'с 18:00 до 19:30', '23:00-00:30'
+    m_range = re.search(
+        r"\b(?:с\s+)?(\d{1,2})[:.](\d{2})\s*(?:[-—–]+|до|по)\s*(\d{1,2})[:.](\d{2})\b",
+        clean,
+        flags=re.I,
+    )
     if m_range:
         h1, m1 = int(m_range.group(1)), int(m_range.group(2))
         h2, m2 = int(m_range.group(3)), int(m_range.group(4))
         if 0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= h2 <= 23 and 0 <= m2 <= 59:
             parsed_time = f"{h1:02d}:{m1:02d}"
             diff = (h2 * 60 + m2) - (h1 * 60 + m1)
+            if diff <= 0:
+                diff += 24 * 60
             if MIN_DURATION_MIN <= diff <= MAX_DURATION_MIN:
                 parsed_dur = diff
             clean = clean[:m_range.start()] + " " + clean[m_range.end():]
 
+    # 3. Явная длительность ('на 1.5 часа', '1 час 30 минут', 'полтора часа', '90 минут', 'на час')
     if parsed_dur is None:
         if re.search(r"\b(?:на\s+)?полтора\s+часа\b", clean, flags=re.I):
             parsed_dur = 90
@@ -772,90 +875,129 @@ def parse_diary_text(raw_text: str, default_kind: str | None = None, now_dt: dat
             parsed_dur = 30
             clean = re.sub(r"\b(?:на\s+)?полчаса\b", " ", clean, flags=re.I)
         else:
-            m_dur_h = re.search(r"\b(?:на\s+)?(\d+(?:[.,]\d+)?)\s*(?:часа|часов|час|ч\b)", clean, flags=re.I)
-            if m_dur_h:
+            for m_dur_h in re.finditer(
+                r"\b(?:на\s+)?(\d+(?:[.,]\d+)?)\s*(?:часа|часов|час|ч\b)(?:\s+(?:и\s+)?(\d{1,2})\s*(?:минут\w*|мин\b))?",
+                clean,
+                flags=re.I,
+            ):
                 chunk_before = clean[max(0, m_dur_h.start() - 3):m_dur_h.start()].lower()
-                is_start_time_phrase = bool(re.search(r"\bв\s*$", chunk_before)) and "на " not in m_dur_h.group(0).lower()
-                if not is_start_time_phrase:
-                    val_h = float(m_dur_h.group(1).replace(",", "."))
-                    cand_min = int(round(val_h * 60))
-                    if MIN_DURATION_MIN <= cand_min <= MAX_DURATION_MIN:
-                        parsed_dur = cand_min
-                        clean = clean[:m_dur_h.start()] + " " + clean[m_dur_h.end():]
+                is_start_time_phrase = bool(re.search(r"\bв\s*$", chunk_before)) and not m_dur_h.group(0).lower().startswith("на ")
+                if is_start_time_phrase:
+                    continue
+                val_h = float(m_dur_h.group(1).replace(",", "."))
+                extra_m = int(m_dur_h.group(2)) if m_dur_h.group(2) else 0
+                cand_min = int(round(val_h * 60)) + extra_m
+                if MIN_DURATION_MIN <= cand_min <= MAX_DURATION_MIN:
+                    parsed_dur = cand_min
+                    clean = clean[:m_dur_h.start()] + " " + clean[m_dur_h.end():]
+                    break
             if parsed_dur is None and re.search(r"\bна\s+час\b", clean, flags=re.I):
                 parsed_dur = 60
                 clean = re.sub(r"\bна\s+час\b", " ", clean, flags=re.I)
 
     if parsed_dur is None:
-        m_dur_m = re.search(r"\b(?:на\s+)?(\d{1,3})\s*(?:минут\w*|мин\b|м\b)", clean, flags=re.I)
-        if m_dur_m:
+        for m_dur_m in re.finditer(r"\b(?:на\s+)?(\d{1,3})\s*(?:минут\w*|мин\b)", clean, flags=re.I):
             cand_min = int(m_dur_m.group(1))
             if MIN_DURATION_MIN <= cand_min <= MAX_DURATION_MIN:
                 parsed_dur = cand_min
                 clean = clean[:m_dur_m.start()] + " " + clean[m_dur_m.end():]
+                break
 
-    m_dmy = re.search(r"\b(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?\b", clean)
-    if m_dmy:
-        day = int(m_dmy.group(1))
-        month = int(m_dmy.group(2))
-        year = int(m_dmy.group(3)) if m_dmy.group(3) else now.year
-        if year < 100:
-            year += 2000
+    # 4a. Дата: ISO YYYY-MM-DD (до парсинга времени, чтобы '2026-12-05' не превращалось в 12:05)
+    m_iso_d = re.search(r"\b(?:(?:в|на)\s+)?([0-9]{4})-([0-9]{2})-([0-9]{2})\b", clean)
+    if m_iso_d:
         try:
-            cand_d = datetime.date(year, month, day)
-            if not m_dmy.group(3) and cand_d < now.date():
-                cand_d = datetime.date(year + 1, month, day)
-            parsed_date = cand_d
-            clean = clean[:m_dmy.start()] + " " + clean[m_dmy.end():]
+            parsed_date = datetime.date(int(m_iso_d.group(1)), int(m_iso_d.group(2)), int(m_iso_d.group(3)))
+            clean = clean[:m_iso_d.start()] + " " + clean[m_iso_d.end():]
         except ValueError:
             pass
 
+    # 4b. Дата: ДД.ММ(.ГГГГ) или ДД/ММ(/ГГГГ), не путая 'в 10.05' со временем
     if parsed_date is None:
-        month_words = {
-            "январ": 1, "феврал": 2, "март": 3, "апрел": 4, "ма": 5, "июн": 6,
-            "июл": 7, "август": 8, "сентябр": 9, "октябр": 10, "ноябр": 11, "декабр": 12,
-        }
-        m_mon = re.search(r"\b(\d{1,2})\s+([а-яё]+)\b", clean, flags=re.I)
-        if m_mon:
-            d_num = int(m_mon.group(1))
-            m_word = m_mon.group(2).lower()
-            for stem, m_num in month_words.items():
-                if m_word.startswith(stem):
-                    try:
-                        cand_d = datetime.date(now.year, m_num, d_num)
-                        if cand_d < now.date():
-                            cand_d = datetime.date(now.year + 1, m_num, d_num)
-                        parsed_date = cand_d
-                        clean = clean[:m_mon.start()] + " " + clean[m_mon.end():]
-                    except ValueError:
-                        pass
-                    break
-
-    if parsed_date is None:
-        m_num_day = re.search(r"\b(?:(?:в|на)\s+)?(\d{1,2})\s*(?:числа|число)\b", clean, flags=re.I)
-        if m_num_day:
-            day_v = int(m_num_day.group(1))
+        for m_dmy in re.finditer(r"\b([0-9]{1,2})([./])([0-9]{1,2})(?:\2([0-9]{2,4}))?\b", clean):
+            day = int(m_dmy.group(1))
+            sep = m_dmy.group(2)
+            month = int(m_dmy.group(3))
+            if sep == "." and not m_dmy.group(4):
+                chunk_before = clean[max(0, m_dmy.start() - 3):m_dmy.start()].lower()
+                if re.search(r"\bв\s*$", chunk_before) and 0 <= day <= 23 and 0 <= month <= 59:
+                    continue
+            year = int(m_dmy.group(4)) if m_dmy.group(4) else now.year
+            if year < 100:
+                year += 2000
             try:
-                cand_d = datetime.date(now.year, now.month, day_v)
-                if cand_d < now.date():
-                    nm = 1 if now.month == 12 else now.month + 1
-                    ny = now.year + 1 if now.month == 12 else now.year
-                    cand_d = datetime.date(ny, nm, day_v)
+                cand_d = datetime.date(year, month, day)
+                if not m_dmy.group(4) and cand_d < now.date():
+                    cand_d = datetime.date(year + 1, month, day)
                 parsed_date = cand_d
-                clean = clean[:m_num_day.start()] + " " + clean[m_num_day.end():]
+                clean = clean[:m_dmy.start()] + " " + clean[m_dmy.end():]
+                break
             except ValueError:
                 pass
 
+    # 5. Дата: '3 декабря', '20-го декабря', '10 мая' (без ложного срабатывания '2 матча')
     if parsed_date is None:
-        m_rel_d = re.search(r"\b(сегодня|завтра|послезавтра)\b", clean, flags=re.I)
+        month_words = {
+            "январ": 1, "феврал": 2, "март": 3, "апрел": 4, "июн": 6,
+            "июл": 7, "август": 8, "сентябр": 9, "октябр": 10, "ноябр": 11, "декабр": 12,
+        }
+        for m_mon in re.finditer(r"\b([0-9]{1,2})(?:-(?:го|е))?\s+([а-яё]+)\b", clean, flags=re.I):
+            d_num = int(m_mon.group(1))
+            m_word = m_mon.group(2).lower()
+            m_num = 5 if m_word in ("май", "мая", "мае", "маю", "маем") else None
+            if m_num is None:
+                for stem, val in month_words.items():
+                    if m_word.startswith(stem):
+                        m_num = val
+                        break
+            if m_num is not None:
+                try:
+                    cand_d = datetime.date(now.year, m_num, d_num)
+                    if cand_d < now.date():
+                        cand_d = datetime.date(now.year + 1, m_num, d_num)
+                    parsed_date = cand_d
+                    clean = clean[:m_mon.start()] + " " + clean[m_mon.end():]
+                    break
+                except ValueError:
+                    pass
+
+    # 6. Дата: '20 числа', '20-го числа', '31 числа' (с переходом в ближайший месяц с таким днем)
+    if parsed_date is None:
+        m_num_day = re.search(r"\b(?:(?:в|на)\s+)?([0-9]{1,2})(?:-(?:го|е))?\s*(?:числа|число)\b", clean, flags=re.I)
+        if m_num_day:
+            day_v = int(m_num_day.group(1))
+            cand_d = None
+            for m_off in range(0, 13):
+                tot_m = (now.month - 1) + m_off
+                ny = now.year + (tot_m // 12)
+                nm = (tot_m % 12) + 1
+                try:
+                    test_d = datetime.date(ny, nm, day_v)
+                except ValueError:
+                    continue
+                if test_d >= now.date():
+                    cand_d = test_d
+                    break
+            if cand_d is not None:
+                parsed_date = cand_d
+                clean = clean[:m_num_day.start()] + " " + clean[m_num_day.end():]
+
+    # 7. Дата: 'сегодня', 'завтра', 'послезавтра'
+    if parsed_date is None:
+        m_rel_d = re.search(r"\b(?:на\s+)?(сегодня|завтра|послезавтра)\b", clean, flags=re.I)
         if m_rel_d:
             word = m_rel_d.group(1).lower()
             offset = 0 if word == "сегодня" else (1 if word == "завтра" else 2)
             parsed_date = now.date() + datetime.timedelta(days=offset)
             clean = clean[:m_rel_d.start()] + " " + clean[m_rel_d.end():]
 
+    # 8. Время начала: '18:30', '18.30', 'в 18-30', 'в 18 00' (STT), 'в 2 часа', 'в 18 ч', 'в 18 ...'
     if parsed_time is None:
-        m_t = re.search(r"\b(?:в\s+)?(\d{1,2})[:.-](\d{2})\b", clean, flags=re.I)
+        m_t = re.search(r"\b(?:в\s+)?([0-9]{1,2})[:.]([0-9]{2})\b", clean, flags=re.I)
+        if not m_t:
+            m_t = re.search(r"\bв\s+([0-9]{1,2})-([0-9]{2})\b", clean, flags=re.I)
+        if not m_t:
+            m_t = re.search(r"\bв\s+([0-9]{1,2})\s+([0-9]{2})\b(?!(?:\s*(?:мин|числ|дн|час|ч\b|м\b|кг|руб)))", clean, flags=re.I)
         if m_t:
             hh, mm = int(m_t.group(1)), int(m_t.group(2))
             if 0 <= hh <= 23 and 0 <= mm <= 59:
@@ -863,15 +1005,22 @@ def parse_diary_text(raw_text: str, default_kind: str | None = None, now_dt: dat
                 clean = clean[:m_t.start()] + " " + clean[m_t.end():]
         else:
             m_h = re.search(
-                r"\bв\s+(\d{1,2})(?:\s*(часа|часов|час|утра|дня|вечера)\b|(?=$|[,;.]|\s+(?:с|на|по|к)\b))",
+                r"\bв\s+([0-9]{1,2})\s*(?:(?:часа|часов|час|ч\b)\s*(утра|дня|вечера|ночи)?\b|(утра|дня|вечера|ночи)\b)",
+                clean,
+                flags=re.I,
+            ) or re.search(
+                r"\bв\s+([0-9]{1,2})\s*(?=$|[,;.]|\s+(?:с|на|по|к|в|во|для|до|после)\b)()",
                 clean,
                 flags=re.I,
             )
             if m_h:
                 hh = int(m_h.group(1))
-                unit = (m_h.group(2) or "").lower()
+                unit = (m_h.group(2) or m_h.group(3) or "").lower()
                 if 0 <= hh <= 23:
-                    if unit == "вечера" and hh < 12:
+                    if unit == "ночи":
+                        if hh == 12:
+                            hh = 0
+                    elif unit == "вечера" and hh < 12:
                         hh += 12
                     elif unit == "дня" and 1 <= hh <= 6:
                         hh += 12
@@ -880,6 +1029,7 @@ def parse_diary_text(raw_text: str, default_kind: str | None = None, now_dt: dat
                     parsed_time = f"{hh:02d}:00"
                     clean = clean[:m_h.start()] + " " + clean[m_h.end():]
 
+    # 9. Дни недели ('в среду', 'во вторник', 'пн'...)
     if parsed_date is None:
         weekdays_map = {
             "понедельник": 0, "пн": 0,
@@ -888,7 +1038,7 @@ def parse_diary_text(raw_text: str, default_kind: str | None = None, now_dt: dat
             "четверг": 3, "чт": 3,
             "пятницу": 4, "пятница": 4, "пт": 4,
             "субботу": 5, "суббота": 5, "сб": 5,
-            "воскресенье": 6, "вс": 6,
+            "воскресенье": 6, "воскресение": 6, "вс": 6,
         }
         for w_name, w_idx in weekdays_map.items():
             pat = rf"\b(?:(?:в|во|на)\s+)?{w_name}\b"
@@ -907,21 +1057,36 @@ def parse_diary_text(raw_text: str, default_kind: str | None = None, now_dt: dat
                 clean = clean[:m_wd.start()] + " " + clean[m_wd.end():]
                 break
 
+    date_explicit = parsed_date is not None
+    time_explicit = parsed_time is not None
+    dur_explicit = parsed_dur is not None
+
+    # Fallback даты и времени
     if parsed_date is None:
-        if parsed_time is not None:
+        if default_date:
+            parsed_date = datetime.date.fromisoformat(validate_date_str(default_date))
+        elif parsed_time is not None:
             hh, mm = map(int, parsed_time.split(":"))
             parsed_date = now.date() if (hh, mm) > (now.hour, now.minute) else (now.date() + datetime.timedelta(days=1))
+        elif now.hour >= 23:
+            parsed_date = now.date() + datetime.timedelta(days=1)
         else:
             parsed_date = now.date()
 
     if parsed_time is None:
-        next_hour = (now.hour + 1) % 24
-        parsed_time = f"{next_hour:02d}:00" if parsed_date == now.date() else "10:00"
+        if parsed_date == now.date():
+            if now.hour >= 23:
+                parsed_time = f"23:{min(55, max(now.minute + 5, 55)):02d}"
+            else:
+                parsed_time = f"{now.hour + 1:02d}:00"
+        else:
+            parsed_time = "10:00"
 
     if parsed_dur is None:
         parsed_dur = DEFAULT_DURATION_BY_KIND.get(kind, 30)
 
-    clean = re.sub(r"\b(?:в|во|на)\s*$", "", clean, flags=re.I)
+    # Финальная очистка названия
+    clean = re.sub(r"\b(?:в|во|на|с|до|по|к)\s*$", "", clean, flags=re.I)
     clean = re.sub(r"^[\s,.:;-]+|[\s,.:;-]+$", "", clean)
     clean = re.sub(r"\s+", " ", clean).strip()
     if not clean:
@@ -935,6 +1100,9 @@ def parse_diary_text(raw_text: str, default_kind: str | None = None, now_dt: dat
         "date": parsed_date.isoformat(),
         "start_time": parsed_time,
         "duration_min": parsed_dur,
+        "date_explicit": date_explicit,
+        "time_explicit": time_explicit,
+        "duration_explicit": dur_explicit,
     }
 
 
@@ -952,6 +1120,38 @@ def _format_time_range(entry: dict) -> str:
     if dur:
         return f"{st} - {format_end_time(st, dur)}"
     return st
+
+
+def _safe_cb_ref(prefix: str, item: dict) -> str:
+    eid = str(item.get("id") or "")
+    cand = f"{prefix}{eid}"
+    if len(cand.encode("utf-8")) <= 64:
+        return cand
+    seq = item.get("seq")
+    return f"{prefix}{seq}" if seq is not None else cand[:64]
+
+
+def _join_lines_bounded(lines: list[str], max_chars: int = 3850) -> str:
+    kept = []
+    cur_len = 0
+    for idx, line in enumerate(lines):
+        add_len = len(line) + (1 if kept else 0)
+        if cur_len + add_len > max_chars:
+            kept.append("<i>...список сокращен (полный вид в Mini App)</i>")
+            break
+        kept.append(line)
+        cur_len += add_len
+    return "\n".join(kept)
+
+
+def _mini_app_url_with_date(mini_app_url: str | None, date_str: str | None) -> str | None:
+    if not mini_app_url or not str(mini_app_url).startswith("https://"):
+        return None
+    url = str(mini_app_url).strip()
+    if not date_str or "date=" in url:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}date={date_str}"
 
 
 def get_diary_day_card(date_str: str | None = None, mini_app_url: str | None = None, path: str | None = None) -> tuple[str, dict]:
@@ -974,7 +1174,7 @@ def get_diary_day_card(date_str: str | None = None, mini_app_url: str | None = N
     if not entries:
         lines.append("<i>На этот день записей пока нет.</i>")
     else:
-        for item in entries:
+        for item in entries[:20]:
             mark = "[✓]" if item.get("status") == "done" else _kind_badge(item.get("kind", "event"))
             t_range = _format_time_range(item)
             title_esc = html.escape(item.get("title", ""))
@@ -982,6 +1182,8 @@ def get_diary_day_card(date_str: str | None = None, mini_app_url: str | None = N
                 lines.append(f"<code>{t_range:13}</code> {mark} <s>{title_esc}</s>")
             else:
                 lines.append(f"<code>{t_range:13}</code> <b>{mark}</b> {title_esc}")
+        if len(entries) > 20:
+            lines.append(f"<i>...и еще {len(entries) - 20} (откройте Mini App)</i>")
 
     windows = sched["free_windows"]
     if windows:
@@ -997,8 +1199,9 @@ def get_diary_day_card(date_str: str | None = None, mini_app_url: str | None = N
     ])
 
     rows = []
-    if mini_app_url and str(mini_app_url).startswith("https://"):
-        rows.append([{"text": "Открыть Планировщик (Mini App)", "web_app": {"url": mini_app_url}}])
+    app_day_url = _mini_app_url_with_date(mini_app_url, target_date)
+    if app_day_url:
+        rows.append([{"text": "Открыть Планировщик (Mini App)", "web_app": {"url": app_day_url}}])
 
     rows.append([
         {"text": "• Сегодня •" if target_date == today_str else "Сегодня", "callback_data": f"diary_day_{today_str}"},
@@ -1021,7 +1224,7 @@ def get_diary_day_card(date_str: str | None = None, mini_app_url: str | None = N
             if len(short_t) > 14:
                 short_t = short_t[:12] + ".."
             btn_lbl = f"{item.get('start_time', '')} {short_t}"
-            item_row.append({"text": btn_lbl, "callback_data": f"diary_detail_{item['id']}"})
+            item_row.append({"text": btn_lbl, "callback_data": _safe_cb_ref("diary_detail_", item)})
             if len(item_row) == 2:
                 rows.append(item_row)
                 item_row = []
@@ -1029,7 +1232,7 @@ def get_diary_day_card(date_str: str | None = None, mini_app_url: str | None = N
             rows.append(item_row)
 
     rows.append([{"text": "« В Главное Меню", "callback_data": "nav_main"}])
-    return "\n".join(lines), {"inline_keyboard": rows}
+    return _join_lines_bounded(lines), {"inline_keyboard": rows}
 
 
 def get_diary_week_card(start_date_str: str | None = None, mini_app_url: str | None = None, path: str | None = None) -> tuple[str, dict]:
@@ -1053,11 +1256,14 @@ def get_diary_week_card(start_date_str: str | None = None, mini_app_url: str | N
                 mark = "[✓]" if item.get("status") == "done" else _kind_badge(item.get("kind", "event"))
                 t_range = _format_time_range(item)
                 lines.append(f"  • <code>{t_range}</code> {mark} {html.escape(item.get('title', ''))}")
+            if len(day["entries"]) > 5:
+                lines.append(f"  <i>...и еще {len(day['entries']) - 5}</i>")
         day_btns.append({"text": f"{day['weekday_short']} {day['day_num']}", "callback_data": f"diary_day_{day['date']}"})
 
     rows = []
-    if mini_app_url and str(mini_app_url).startswith("https://"):
-        rows.append([{"text": "Открыть Планировщик (Mini App)", "web_app": {"url": mini_app_url}}])
+    app_week_url = _mini_app_url_with_date(mini_app_url, week["week_start"])
+    if app_week_url:
+        rows.append([{"text": "Открыть Планировщик (Mini App)", "web_app": {"url": app_week_url}}])
     rows.append(day_btns[:4])
     rows.append(day_btns[4:])
     rows.append([
@@ -1068,7 +1274,7 @@ def get_diary_week_card(start_date_str: str | None = None, mini_app_url: str | N
         {"text": "Сегодня", "callback_data": f"diary_day_{today_iso()}"},
         {"text": "« В Главное Меню", "callback_data": "nav_main"},
     ])
-    return "\n".join(lines), {"inline_keyboard": rows}
+    return _join_lines_bounded(lines), {"inline_keyboard": rows}
 
 
 def get_diary_preview_card(draft_id: str, draft: dict, conflicts: list, suggested_time: str | None = None) -> tuple[str, dict]:
@@ -1132,16 +1338,17 @@ def get_diary_detail_card(entry_id: str, mini_app_url: str | None = None, path: 
     done_lbl = "Вернуть в план" if item.get("status") == "done" else "Выполнено"
     flip_lbl = "Тип: Дело" if kind == "training" else "Тип: Тренировка"
     rows = []
-    if mini_app_url and str(mini_app_url).startswith("https://"):
-        rows.append([{"text": "Открыть в Планировщике", "web_app": {"url": mini_app_url}}])
+    app_detail_url = _mini_app_url_with_date(mini_app_url, item.get("date"))
+    if app_detail_url:
+        rows.append([{"text": "Открыть в Планировщике", "web_app": {"url": app_detail_url}}])
     rows.extend([
         [
-            {"text": done_lbl, "callback_data": f"diary_done_{item['id']}"},
-            {"text": "Перенести", "callback_data": f"diary_move_{item['id']}"},
+            {"text": done_lbl, "callback_data": _safe_cb_ref("diary_done_", item)},
+            {"text": "Перенести", "callback_data": _safe_cb_ref("diary_move_", item)},
         ],
         [
-            {"text": flip_lbl, "callback_data": f"diary_flip_{item['id']}"},
-            {"text": "Удалить", "callback_data": f"diary_del_{item['id']}"},
+            {"text": flip_lbl, "callback_data": _safe_cb_ref("diary_flip_", item)},
+            {"text": "Удалить", "callback_data": _safe_cb_ref("diary_del_", item)},
         ],
         [
             {"text": "« К дню", "callback_data": f"diary_day_{item['date']}"},
@@ -1172,7 +1379,8 @@ def get_diary_prompt_card(kind: str, date_str: str | None = None, mini_app_url: 
         examples,
     ]
     rows = []
-    if mini_app_url and str(mini_app_url).startswith("https://"):
-        rows.append([{"text": "Открыть Планировщик (Mini App)", "web_app": {"url": mini_app_url}}])
+    app_prompt_url = _mini_app_url_with_date(mini_app_url, target_date)
+    if app_prompt_url:
+        rows.append([{"text": "Открыть Планировщик (Mini App)", "web_app": {"url": app_prompt_url}}])
     rows.append([{"text": "« Назад к дню", "callback_data": f"diary_day_{target_date}"}])
     return "\n".join(lines), {"inline_keyboard": rows}

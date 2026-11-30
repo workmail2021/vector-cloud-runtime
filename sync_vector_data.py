@@ -10,13 +10,14 @@
 import os
 import sys
 import json
+import time
 import urllib.request
 import ssl
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 NOTES_FILE = os.path.join(BASE_DIR, "notes.json")
-REMOTE_URL = os.environ.get("VECTOR_REMOTE_URL", "https://vector-ai-assistant-u73o.onrender.com")
-SYNC_SECRET = "vec_sec_99a8b7c6d5e4f3a2b1029384756"
+REMOTE_URL = os.environ.get("VECTOR_REMOTE_URL", "https://vector-ai-assistant-u73o.onrender.com").strip().rstrip("/")
+SYNC_SECRET = os.environ.get("VECTOR_SYNC_SECRET", "vec_sec_99a8b7c6d5e4f3a2b1029384756").strip()
 
 def check_status():
     ctx = ssl.create_default_context()
@@ -31,7 +32,7 @@ def check_status():
                 return True
         except Exception as e:
             if attempt == 1:
-                print(f"⚠️ Первая попытка: {e}. Повтор через 3 сек (пробуждение контейнера Render)...")
+                print(f"[!] Первая попытка: {e}. Повтор через 3 сек (пробуждение контейнера Render)...")
                 time.sleep(3)
             else:
                 print(f"[!] [ОБЛАКО НЕДОСТУПНО] {e}")
@@ -105,7 +106,7 @@ def cmd_pull():
                     return True
         except Exception as e:
             if attempt == 1:
-                print(f"⚠️ Первая попытка: {e}. Повтор через 3 сек...")
+                print(f"[!] Первая попытка: {e}. Повтор через 3 сек...")
                 time.sleep(3)
             else:
                 print(f"[!] [PULL СБОЙ] {e}")
@@ -116,7 +117,7 @@ def cmd_push():
     url = f"{REMOTE_URL}/api/sync_notes"
     notes, src_path = load_local_notes()
     if not notes:
-        print(f"❌ [PUSH ОТКЛОНЕН] Локальная база заметок пуста (проверены {get_local_notes_candidates()}).")
+        print(f"[!] [PUSH ОТКЛОНЕН] Локальная база заметок пуста (проверены {get_local_notes_candidates()}).")
         print("   Отправка отменена во избежание случайного затирания данных в облаке!")
         return False
 
@@ -132,7 +133,7 @@ def cmd_push():
                     return True
         except Exception as e:
             if attempt == 1:
-                print(f"⚠️ Первая попытка: {e}. Повтор через 3 сек...")
+                print(f"[!] Первая попытка: {e}. Повтор через 3 сек...")
                 time.sleep(3)
             else:
                 print(f"[!] [PUSH СБОЙ] {e}")
@@ -145,5 +146,9 @@ if __name__ == "__main__":
         cmd_pull()
     elif action == "push":
         cmd_push()
+    elif action == "diary":
+        import diary_sync
+        ok, info = diary_sync.sync_diary_bidirectional(remote_url=REMOTE_URL, sync_secret=SYNC_SECRET, timeout_sec=45, retries=2)
+        print(f"[{'OK' if ok else '!'}] [DIARY SYNC] {info}")
     else:
         check_status()

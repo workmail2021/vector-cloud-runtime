@@ -42,6 +42,22 @@ def log(msg: str):
     except Exception:
         pass
 
+def is_test_note(item_or_text):
+    """Строгая проверка на тестовые заметки (как в text, так и в title)"""
+    if isinstance(item_or_text, dict):
+        text = f"{item_or_text.get('text', '')} {item_or_text.get('title', '')}"
+    else:
+        text = str(item_or_text or "")
+    lower = text.lower()
+    return any(marker in lower for marker in [
+        "тестовая заметка",
+        "тестовой заметк",
+        "тестовую заметк",
+        "test_note",
+        "test note",
+        "[test]"
+    ])
+
 def create_snapshots():
     os.makedirs(BACKUP_DIR, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -52,6 +68,7 @@ def create_snapshots():
             bak = os.path.join(BACKUP_DIR, f"boxing_athletes_3h_{ts}.json")
             with open(bak, "w", encoding="utf-8") as f:
                 json.dump(d, f, ensure_ascii=False, indent=2)
+            os.chmod(bak, 0o600)
         except Exception as e:
             log(f"[!] Ошибка создания бэкапа Boxing: {e}")
 
@@ -62,6 +79,7 @@ def create_snapshots():
             bak = os.path.join(BACKUP_DIR, f"vector_notes_3h_{ts}.json")
             with open(bak, "w", encoding="utf-8") as f:
                 json.dump(n, f, ensure_ascii=False, indent=2)
+            os.chmod(bak, 0o600)
         except Exception as e:
             log(f"[!] Ошибка создания бэкапа Vector: {e}")
 
@@ -283,11 +301,15 @@ def sync_vector():
 
     notes_by_id = {}
     for n in local_notes:
+        if is_test_note(n):
+            continue
         nid = _deterministic_nid(n)
         notes_by_id[nid] = n
 
     if cloud_notes and isinstance(cloud_notes, list):
         for cn in cloud_notes:
+            if is_test_note(cn):
+                continue
             cid = _deterministic_nid(cn)
             if cid not in notes_by_id:
                 notes_by_id[cid] = cn
@@ -303,18 +325,26 @@ def sync_vector():
     except Exception:
         pass
 
-    # 4. Сохранение объединенных заметок локально и зеркалирование
+    # 4. Сохранение объединенных заметок локально и зеркалирование во все контуры
     try:
         with open(VECTOR_NOTES_LOCAL, "w", encoding="utf-8") as f:
             json.dump(merged_notes, f, ensure_ascii=False, indent=2)
         os.chmod(VECTOR_NOTES_LOCAL, 0o600)
 
-        # Зеркалирование в каталог vector-cloud-runtime
-        vec_runtime_notes = os.path.join(PROJECT_ROOT, "vector-cloud-runtime", "notes.json")
-        if os.path.exists(os.path.dirname(vec_runtime_notes)):
-            with open(vec_runtime_notes, "w", encoding="utf-8") as vf:
-                json.dump(merged_notes, vf, ensure_ascii=False, indent=2)
-            os.chmod(vec_runtime_notes, 0o600)
+        # Зеркалирование во все контуры (vector-cloud-runtime, Render, data_backup)
+        mirrors = [
+            os.path.join(PROJECT_ROOT, "vector-cloud-runtime", "notes.json"),
+            os.path.join(PROJECT_ROOT, "Бот_Вектор", "05_Облачный_Контур_Render", "notes.json"),
+            os.path.join(PROJECT_ROOT, "data_backup", "notes.json")
+        ]
+        for m_path in mirrors:
+            if os.path.exists(os.path.dirname(m_path)):
+                try:
+                    with open(m_path, "w", encoding="utf-8") as mf:
+                        json.dump(merged_notes, mf, ensure_ascii=False, indent=2)
+                    os.chmod(m_path, 0o600)
+                except Exception as me:
+                    log(f"[!] Ошибка зеркалирования {m_path}: {me}")
     except Exception as e:
         log(f"[X] [VECTOR BOT] Ошибка локальной записи заметок: {e}")
         return False

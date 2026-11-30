@@ -33,6 +33,7 @@ DEFAULT_OWNER_ID = 6375883079
 INIT_DATA_HEADER = "X-Telegram-Init-Data"
 SYNC_SECRET_HEADER = "X-Sync-Secret"
 MAX_PAYLOAD_SIZE = 256 * 1024  # 256 KB
+MAX_SYNC_PAYLOAD_SIZE = 1024 * 1024  # 1 MB for /api/sync_diary
 MAX_INIT_DATA_LEN = 16384
 MAX_INIT_DATA_AGE_S = 86400
 MAX_CLOCK_SKEW_S = 300
@@ -104,7 +105,7 @@ def get_bot_token() -> str | None:
 
 
 def get_owner_chat_id() -> int:
-    raw = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    raw = (os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("DIARY_OWNER_ID") or "").strip()
     if raw:
         try:
             return int(raw)
@@ -169,7 +170,7 @@ def validate_init_data(init_data: str, bot_token: str, max_age_s: int = MAX_INIT
 
 
 def _client_ip(handler) -> str:
-    if os.environ.get("TRUST_PROXY") == "1":
+    if os.environ.get("TRUST_PROXY") == "1" or os.environ.get("RENDER"):
         fwd = handler.headers.get("X-Forwarded-For")
         if fwd:
             return fwd.split(",")[0].strip()
@@ -239,7 +240,17 @@ def _require_sync_secret(handler, query: dict, fallback_secret: str | None = Non
     return True
 
 
-def _read_json_body(handler) -> dict | None:
+def _as_bool(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def _read_json_body(handler, max_size: int = MAX_PAYLOAD_SIZE) -> dict | None:
     raw_len = handler.headers.get("Content-Length", "0")
     try:
         length = int(raw_len)
@@ -249,7 +260,7 @@ def _read_json_body(handler) -> dict | None:
     if length < 0:
         send_json(handler, {"ok": False, "error": "invalid_content_length"}, 400)
         return None
-    if length > MAX_PAYLOAD_SIZE:
+    if length > max_size:
         send_json(handler, {"ok": False, "error": "payload_too_large"}, 413)
         return None
     if length == 0:
@@ -266,14 +277,44 @@ def _read_json_body(handler) -> dict | None:
     return data
 
 
-def _persist_redis(redis_client, diary_path: str | None = None):
+def _persist_redis(redis_client, diary_path: str | None = None, store: dict | None = None):
     if not redis_client:
         return
     try:
-        store = diary_engine.load_store(diary_path)
-        redis_client.set("vector:diary", json.dumps(store, ensure_ascii=False))
+        payload = store if store is not None else diary_engine.load_store(diary_path)
+        redis_client.set("vector:diary", json.dumps(payload, ensure_ascii=False))
     except Exception as exc:
         logger.warning("Ошибка сохранения diary в Redis: %s", type(exc).__name__)
+
+
+def restore_diary_from_redis(redis_client, diary_path: str | None = None) -> dict | None:
+    """Восстанавливает и объединяет diary.json из Redis при холодном старте (даже если на диске пустой файл)."""
+    if not redis_client:
+        return None
+    try:
+        raw_redis = redis_client.get("vector:diary")
+    except Exception as exc:
+        logger.warning("Ошибка чтения diary из Redis: %s", type(exc).__name__)
+        return None
+    if not raw_redis:
+        return None
+    try:
+        remote_store = json.loads(raw_redis)
+    except (TypeError, ValueError):
+        logger.warning("Невалидный JSON vector:diary в Redis")
+        return None
+    if not isinstance(remote_store, dict):
+        return None
+
+    target = diary_path or diary_engine.DIARY_FILE
+    with locked(target):
+        try:
+            local_store = diary_engine.load_store(target)
+        except JsonStoreError:
+            local_store = diary_engine._default_store()
+        merged = diary_engine.merge_stores(local_store, remote_store)
+        saved = diary_engine.save_store(merged, target)
+    return saved
 
 
 def _serialize_conflict(c: dict) -> dict:
@@ -377,17 +418,23 @@ def handle_diary_post(
             return True
         if not _require_sync_secret(handler, query, fallback_secret=fallback_sync_secret):
             return True
-        body = _read_json_body(handler)
+        body = _read_json_body(handler, max_size=MAX_SYNC_PAYLOAD_SIZE)
         if body is None:
             return True
-        incoming = body.get("store", body)
+        if "store" in body:
+            if not isinstance(body["store"], dict):
+                send_json(handler, {"ok": False, "error": "invalid_payload"}, 400)
+                return True
+            incoming = body["store"]
+        else:
+            incoming = body
         target = diary_path or diary_engine.DIARY_FILE
         try:
             with locked(target):
                 local = diary_engine.load_store(target)
                 merged = diary_engine.merge_stores(local, incoming)
                 saved = diary_engine.save_store(merged, target)
-            _persist_redis(redis_client, target)
+                _persist_redis(redis_client, target, store=saved)
             send_json(handler, {"ok": True, "entries_count": len(saved["entries"]), "store": saved})
         except JsonStoreError:
             send_json(handler, {"ok": False, "error": "storage_corrupted"}, 500)
@@ -404,6 +451,8 @@ def handle_diary_post(
     if body is None:
         return True
 
+    target = diary_path or diary_engine.DIARY_FILE
+
     if path == "/api/diary/check":
         try:
             conflicts, suggested = diary_engine.detect_time_conflicts(
@@ -411,7 +460,7 @@ def handle_diary_post(
                 body.get("start_time", "10:00"),
                 body.get("duration_min"),
                 exclude_id=body.get("exclude_id"),
-                path=diary_path,
+                path=target,
             )
             send_json(handler, {
                 "ok": True,
@@ -421,21 +470,24 @@ def handle_diary_post(
             })
         except diary_engine.DiaryValidationError as exc:
             send_json(handler, {"ok": False, "error": exc.code, "message": exc.message}, 400)
+        except JsonStoreError:
+            send_json(handler, {"ok": False, "error": "storage_corrupted"}, 500)
         return True
 
     if path == "/api/diary":
         try:
-            entry = diary_engine.add_entry(
-                kind=body.get("kind", "event"),
-                title=body.get("title", ""),
-                date_str=body.get("date", diary_engine.today_iso()),
-                start_time=body.get("start_time", ""),
-                duration_min=body.get("duration_min"),
-                notes=body.get("notes", ""),
-                force=bool(body.get("force", False)),
-                path=diary_path,
-            )
-            _persist_redis(redis_client, diary_path)
+            with locked(target):
+                entry = diary_engine.add_entry(
+                    kind=body.get("kind", "event"),
+                    title=body.get("title", ""),
+                    date_str=body.get("date", diary_engine.today_iso()),
+                    start_time=body.get("start_time", ""),
+                    duration_min=body.get("duration_min"),
+                    notes=body.get("notes", ""),
+                    force=_as_bool(body.get("force", False)),
+                    path=target,
+                )
+                _persist_redis(redis_client, target)
             send_json(handler, {"ok": True, "entry": entry}, 201)
         except diary_engine.DiaryConflictError as c_err:
             send_json(handler, {
@@ -456,15 +508,16 @@ def handle_diary_post(
             send_json(handler, {"ok": False, "error": "missing_id"}, 400)
             return True
         try:
-            if body.get("toggle_done"):
-                updated = diary_engine.toggle_entry_done(eid, path=diary_path)
-            else:
-                updates = {k: body[k] for k in ("kind", "title", "date", "start_time", "duration_min", "status", "notes") if k in body}
-                updated = diary_engine.update_entry(eid, updates, force=bool(body.get("force", False)), path=diary_path)
-            if not updated:
-                send_json(handler, {"ok": False, "error": "not_found"}, 404)
-                return True
-            _persist_redis(redis_client, diary_path)
+            with locked(target):
+                if _as_bool(body.get("toggle_done", False)):
+                    updated = diary_engine.toggle_entry_done(eid, path=target)
+                else:
+                    updates = {k: body[k] for k in ("kind", "title", "date", "start_time", "duration_min", "status", "notes") if k in body}
+                    updated = diary_engine.update_entry(eid, updates, force=_as_bool(body.get("force", False)), path=target)
+                if not updated:
+                    send_json(handler, {"ok": False, "error": "not_found"}, 404)
+                    return True
+                _persist_redis(redis_client, target)
             send_json(handler, {"ok": True, "entry": updated})
         except diary_engine.DiaryConflictError as c_err:
             send_json(handler, {
@@ -485,14 +538,15 @@ def handle_diary_post(
             send_json(handler, {"ok": False, "error": "missing_id"}, 400)
             return True
         try:
-            deleted = diary_engine.delete_entry(eid, path=diary_path)
+            with locked(target):
+                deleted = diary_engine.delete_entry(eid, path=target)
+                if not deleted:
+                    send_json(handler, {"ok": False, "error": "not_found"}, 404)
+                    return True
+                _persist_redis(redis_client, target)
         except JsonStoreError:
             send_json(handler, {"ok": False, "error": "storage_corrupted"}, 500)
             return True
-        if not deleted:
-            send_json(handler, {"ok": False, "error": "not_found"}, 404)
-            return True
-        _persist_redis(redis_client, diary_path)
         send_json(handler, {"ok": True, "deleted": True, "id": eid})
         return True
 
@@ -511,7 +565,7 @@ class DiaryStandaloneHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", f"Content-Type, {INIT_DATA_HEADER}")
+        self.send_header("Access-Control-Allow-Headers", f"Content-Type, {INIT_DATA_HEADER}, {SYNC_SECRET_HEADER}")
         self.end_headers()
 
     def do_HEAD(self):
