@@ -621,7 +621,7 @@
   <div class="app">
     <div class="header">
       <div>
-        <div class="brand-title">ВЕКТОР // ЕЖЕДНЕВНИК</div>
+        <div class="brand-title">ВЕКТОР // ЕЖЕДНЕВНИК <span style="font-size:11px; color:var(--muted); font-weight:700;">v2.5.1-beta</span></div>
         <div class="brand-sub" id="status-line">Загрузка расписания...</div>
       </div>
       <button type="button" class="btn-primary" id="btn-open-add">+ ДОБАВИТЬ</button>
@@ -676,6 +676,7 @@
         <button type="button" class="chip" id="qdate-today">Сегодня</button>
         <button type="button" class="chip" id="qdate-tomorrow">Завтра</button>
         <button type="button" class="chip" id="qdate-after">Послезавтра</button>
+        <button type="button" class="chip" id="qdate-plus1">+1 день</button>
       </div>
 
       <div class="two-cols">
@@ -750,7 +751,90 @@
       deleteArmTimer: null,
       loadSeq: 0,
       conflictSeq: 0,
+      isCachePreview: false,
     };
+
+    const CACHE_STORAGE_KEY = 'vector_diary_cache_v1';
+
+    function safeLocalStorage() {
+      try {
+        return typeof localStorage !== 'undefined' ? localStorage : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function getCacheParamsKey() {
+      return `${state.selectedDate || 'today'}|${state.weekStart || ''}|${state.kindFilter || 'all'}`;
+    }
+
+    function formatHhMm(tsMs) {
+      try {
+        const dt = new Date(tsMs);
+        const h = String(dt.getHours()).padStart(2, '0');
+        const m = String(dt.getMinutes()).padStart(2, '0');
+        return `${h}:${m}`;
+      } catch (_) {
+        return '--:--';
+      }
+    }
+
+    function readCachedDiary(paramsKey) {
+      const store = safeLocalStorage();
+      if (!store) return null;
+      try {
+        const raw = store.getItem(CACHE_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        const byKey = parsed && typeof parsed.byKey === 'object' ? parsed.byKey : null;
+        if (!byKey) return null;
+        const rec = byKey[paramsKey] || byKey[`today||${state.kindFilter || 'all'}`];
+        if (!rec || !rec.data || !rec.data.day || !rec.data.week) return null;
+        return rec;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function writeCachedDiary(paramsKey, data) {
+      const store = safeLocalStorage();
+      if (!store || !data || !data.ok) return;
+      try {
+        let parsed = {};
+        try {
+          parsed = JSON.parse(store.getItem(CACHE_STORAGE_KEY) || '{}') || {};
+        } catch (_) {
+          parsed = {};
+        }
+        const byKey = parsed && typeof parsed.byKey === 'object' ? parsed.byKey : {};
+        byKey[paramsKey] = { savedAt: Date.now(), data };
+        const entries = Object.entries(byKey).sort((a, b) => (b[1]?.savedAt || 0) - (a[1]?.savedAt || 0));
+        const trimmed = Object.fromEntries(entries.slice(0, 5));
+        store.setItem(CACHE_STORAGE_KEY, JSON.stringify({ byKey: trimmed }));
+      } catch (_) {}
+    }
+
+    function clearCachedDiary() {
+      const store = safeLocalStorage();
+      if (!store) return;
+      try { store.removeItem(CACHE_STORAGE_KEY); } catch (_) {}
+    }
+
+    function setCacheReadOnly(active) {
+      state.isCachePreview = !!active;
+      const addBtn = document.getElementById('btn-open-add');
+      if (addBtn) {
+        addBtn.disabled = state.isCachePreview;
+        addBtn.style.opacity = state.isCachePreview ? '0.55' : '';
+      }
+    }
+
+    function guardCacheReadOnly() {
+      if (!state.isCachePreview) return false;
+      haptic('warn');
+      showError('Показан кэш: дождитесь ответа сервера, чтобы изменять записи.');
+      return true;
+    }
 
     const MONTHS_GEN = ['', 'января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
     const QUICK_CHIPS = {
@@ -871,27 +955,47 @@
     async function loadDiary() {
       showError('');
       const reqSeq = ++state.loadSeq;
+      const cacheKey = getCacheParamsKey();
       const params = new URLSearchParams();
       if (state.selectedDate) params.set('date', state.selectedDate);
       if (state.weekStart) params.set('week_start', state.weekStart);
       params.set('kind', state.kindFilter);
 
+      if (!state.data) {
+        const cached = readCachedDiary(cacheKey);
+        if (cached) {
+          state.today = cached.data.today;
+          if (!state.selectedDate) state.selectedDate = cached.data.day.date;
+          if (!state.weekStart) state.weekStart = cached.data.week.week_start;
+          state.data = cached.data;
+          setCacheReadOnly(true);
+          document.getElementById('status-line').textContent =
+            `Кэш от ${formatHhMm(cached.savedAt)} • обновление...`;
+          renderWeekStrip();
+          renderView();
+        }
+      }
+
       const { status, data } = await apiFetch(`/api/diary?${params.toString()}`);
       if (reqSeq !== state.loadSeq) return;
-      if (!data.ok) {
+      if (!data.ok || !data.day || !data.week) {
         if (status === 400 && data.error === 'invalid_date') {
           state.selectedDate = '';
           state.weekStart = '';
         }
         if (status === 401 || status === 403) {
+          clearCachedDiary();
+          setCacheReadOnly(false);
+          state.data = null;
+          renderWeekStrip();
           showError('Доступ разрешен только владельцу из Telegram Mini App (@vsr_guard_bot).');
           document.getElementById('status-line').textContent = 'Нет авторизации';
         } else if (status === 0 || data.error === 'network_error') {
           showError('Нет связи с сервером. Повторите попытку через пару секунд.');
-          document.getElementById('status-line').textContent = 'Нет связи';
+          document.getElementById('status-line').textContent = state.isCachePreview ? 'Кэш (нет связи)' : 'Нет связи';
         } else {
           showError(`Ошибка загрузки расписания (${data.error || status}).`);
-          document.getElementById('status-line').textContent = 'Ошибка загрузки';
+          document.getElementById('status-line').textContent = state.isCachePreview ? 'Кэш (ошибка сервера)' : 'Ошибка загрузки';
         }
         if (!state.data) {
           const container = document.getElementById('view-container');
@@ -907,10 +1011,13 @@
         return;
       }
 
+      setCacheReadOnly(false);
       state.today = data.today;
       if (!state.selectedDate) state.selectedDate = data.day.date;
       if (!state.weekStart) state.weekStart = data.week.week_start;
       state.data = data;
+      writeCachedDiary(cacheKey, data);
+      writeCachedDiary(getCacheParamsKey(), data);
 
       const [yy, mm] = state.selectedDate.split('-').map(Number);
       document.getElementById('status-line').textContent =
@@ -963,7 +1070,7 @@
       const notesHtml = item.notes ? `<div class="entry-notes">${escHtml(item.notes)}</div>` : '';
       return `
         <div class="${cls}" data-entry-id="${escHtml(item.id)}">
-          <button type="button" class="check-btn" data-toggle-id="${escHtml(item.id)}" aria-label="Отметить">${isDone ? '✓' : ''}</button>
+          <button type="button" class="check-btn" data-toggle-id="${escHtml(item.id)}" aria-label="Отметить" ${state.isCachePreview ? 'disabled' : ''}>${isDone ? '✓' : ''}</button>
           <div class="entry-main">
             <div class="entry-top">
               <span class="entry-time">${escHtml(timeStr)}</span>
@@ -980,7 +1087,7 @@
       container.querySelectorAll('[data-toggle-id]').forEach(btn => {
         btn.addEventListener('click', async (ev) => {
           ev.stopPropagation();
-          if (btn.disabled) return;
+          if (guardCacheReadOnly() || btn.disabled) return;
           btn.disabled = true;
           const id = btn.getAttribute('data-toggle-id');
           haptic('success');
@@ -1000,6 +1107,7 @@
 
       container.querySelectorAll('[data-entry-id]').forEach(card => {
         card.addEventListener('click', () => {
+          if (guardCacheReadOnly()) return;
           const id = card.getAttribute('data-entry-id');
           const allItems = [
             ...(state.data?.day?.entries || []),
@@ -1067,6 +1175,7 @@
 
       container.querySelectorAll('[data-gap-start]').forEach(gap => {
         gap.addEventListener('click', () => {
+          if (guardCacheReadOnly()) return;
           haptic('light');
           openCreateModal({
             date: day.date,
@@ -1117,6 +1226,7 @@
       });
       container.querySelectorAll('[data-entry-id]').forEach(row => {
         row.addEventListener('click', () => {
+          if (guardCacheReadOnly()) return;
           const id = row.getAttribute('data-entry-id');
           for (const d of week.days) {
             const f = d.entries.find(x => x.id === id);
@@ -1370,6 +1480,7 @@
 
     // Bind static events
     document.getElementById('btn-open-add').addEventListener('click', () => {
+      if (guardCacheReadOnly()) return;
       haptic('light');
       openCreateModal({ kind: state.kindFilter === 'event' ? 'event' : 'training' });
     });
@@ -1395,6 +1506,11 @@
         updateNavTabs();
         renderView();
       });
+    });
+
+    document.getElementById('status-line').addEventListener('click', () => {
+      haptic('light');
+      loadDiary();
     });
 
     document.getElementById('btn-prev-week').addEventListener('click', () => {
@@ -1457,6 +1573,11 @@
     document.getElementById('qdate-after').addEventListener('click', () => {
       const baseToday = state.today || localTodayIso();
       document.getElementById('inp-date').value = addDaysIso(baseToday, 2);
+      checkConflictsLive();
+    });
+    document.getElementById('qdate-plus1').addEventListener('click', () => {
+      const curDate = document.getElementById('inp-date').value || state.selectedDate || state.today || localTodayIso();
+      document.getElementById('inp-date').value = addDaysIso(curDate, 1);
       checkConflictsLive();
     });
 
