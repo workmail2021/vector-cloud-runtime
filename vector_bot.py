@@ -533,7 +533,7 @@ def _handle_diary_view_command(chat_id: int, text_lower: str) -> bool:
     today_str = diary_engine.today_iso()
     mini_url = get_diary_mini_app_url()
     if text_lower in (
-        "/diary", "/planner", "/schedule",
+        "/diary", "/planner",
         "ежедневник", "планировщик", "открой ежедневник", "покажи ежедневник",
         "расписание", "мое расписание", "моё расписание", "покажи расписание",
         "расписание на сегодня", "покажи расписание на сегодня", "ежедневник на сегодня",
@@ -1269,7 +1269,7 @@ def get_antigravity_limits_markup():
 def get_main_dashboard_markup():
     return {
         "inline_keyboard": [
-            [{"text": "Ежедневник (Mini App)", "web_app": {"url": get_diary_mini_app_url()}}, {"text": "Расписание", "callback_data": "nav_diary"}],
+            [{"text": "Ежедневник (Mini App)", "web_app": {"url": get_diary_mini_app_url()}}],
             [{"text": "ИИ-Секретарь", "callback_data": "nav_secretary"}, {"text": "Задачи", "callback_data": "nav_tasks"}],
             [{"text": "Заметки", "callback_data": "nav_notes"}, {"text": "Пароли", "callback_data": "nav_pass"}],
             [{"text": "Напоминания", "callback_data": "nav_remind"}, {"text": "Почта", "callback_data": "nav_mail"}],
@@ -3214,7 +3214,6 @@ def setup_bot_commands():
         {"command": "start", "description": "Главное меню"},
         {"command": "menu", "description": "Панель управления"},
         {"command": "diary", "description": "Ежедневник (Mini App и день)"},
-        {"command": "schedule", "description": "Расписание на сегодня"},
         {"command": "secretary", "description": "ИИ-Секретарь"},
         {"command": "tasks", "description": "Задачи и дела"},
         {"command": "notes", "description": "База заметок (3 папки)"},
@@ -3357,7 +3356,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         or cid in QUICK_TARGET_CATEGORY
         or cid in PENDING_NOTE_CATEGORY
     )
-    if text_lower in ("/diary", "/planner", "/schedule") or (has_diary_pending and not text.startswith("/")) or not other_prompt_active:
+    if text_lower in ("/diary", "/planner") or (has_diary_pending and not text.startswith("/")) or not other_prompt_active:
         if _handle_diary_text_input(cid, text, text_lower):
             return
 
