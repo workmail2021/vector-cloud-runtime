@@ -288,8 +288,8 @@ def keep_alive_watchdog_loop():
             utc_now = datetime.datetime.now(datetime.timezone.utc)
             msk_hour = (utc_now.hour + 3) % 24
             
-            # Активное окно с 06:00 до 22:00 MSK
-            if 6 <= msk_hour < 22:
+            # Активное окно с 06:00 до 23:59 MSK
+            if 6 <= msk_hour <= 23:
                 for target in [f"{service_url}/api/status", boxing_url]:
                     try:
                         req = urllib.request.Request(target, headers={"User-Agent": "VectorCloudSentinel/2.0"})

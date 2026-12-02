@@ -182,6 +182,7 @@ def autonomous_scheduler_247():
     last_weekly_week = ""
     last_backup_time = time.time()
     last_cleanup_time = time.time()
+    last_diary_sync_time = 0.0
     last_chat_sort_slot = ''
 
     time.sleep(15) # Пауза при запуске
@@ -235,8 +236,17 @@ def autonomous_scheduler_247():
                 except Exception as e:
                     log_error("AutonomousScheduler", "auto_cleanup", f"Ошибка очистки мусора: {e}", exc=e)
 
-            # 5. Фоновый мониторинг отзывов Яндекс.Карт перенесен в профильный контур Boxing Lab
-            pass
+            # 5. Фоновая синхронизация Ежедневника с облаком (каждые 15 минут)
+            if os.environ.get("VECTOR_DISABLE_CLOUD_SYNC") != "1" and time.time() - last_diary_sync_time >= 900:
+                try:
+                    import diary_sync
+                    ok_sync, info_sync = diary_sync.sync_diary_bidirectional(timeout_sec=25, retries=1)
+                    last_diary_sync_time = time.time()
+                    if ok_sync:
+                        log_info("AutonomousScheduler", "diary_sync", f"Фоновая синхронизация ежедневника: {info_sync}")
+                except Exception as e:
+                    last_diary_sync_time = time.time()
+                    log_warning("AutonomousScheduler", "diary_sync", f"Ошибка синхронизации ежедневника: {e}")
 
             # 6. Автоматический разбор и зачистка чата Telegram (ОТКЛЮЧЕНО)
             # Примечание: фоновая зачистка чата по расписанию отключена, чтобы не удалять диалог
