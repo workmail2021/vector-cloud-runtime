@@ -420,6 +420,8 @@ def _clear_other_prompts_for_diary(chat_id: int):
     QUICK_TARGET_CATEGORY.pop(chat_id, None)
     PENDING_NOTE_CATEGORY.pop(chat_id, None)
 
+_last_diary_pull_ts = 0.0
+
 def _sync_diary_bg():
     if os.environ.get("VECTOR_DISABLE_CLOUD_SYNC") == "1":
         return
@@ -434,6 +436,14 @@ def _sync_diary_bg():
             pass
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
+
+def _sync_diary_bg_throttled(min_interval_s: float = 60.0):
+    global _last_diary_pull_ts
+    now_ts = time.time()
+    if now_ts - _last_diary_pull_ts < min_interval_s:
+        return
+    _last_diary_pull_ts = now_ts
+    _sync_diary_bg()
 
 def _render_diary_chat_card(chat_id: int, text: str, markup: dict, msg_id: int | None = None):
     if msg_id is not None:
@@ -529,6 +539,7 @@ def _commit_diary_draft(draft: dict, override_time: str | None = None, force: bo
         return False, None, ce.conflicts, ce.suggested_time
 
 def _handle_diary_view_command(chat_id: int, text_lower: str) -> bool:
+    _sync_diary_bg_throttled()
     today_str = diary_engine.today_iso()
     mini_url = get_diary_mini_app_url()
     if text_lower in (
@@ -2951,6 +2962,7 @@ def _handle_diary_callback(chat_id: int, msg_id: int, cb_data: str):
 
 def _handle_diary_callback_inner(chat_id: int, msg_id: int, cb_data: str, mini_url: str):
     if cb_data == "nav_diary":
+        _sync_diary_bg_throttled()
         text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
         edit_card(chat_id, msg_id, text, markup)
         return
@@ -3019,7 +3031,12 @@ def _handle_diary_callback_inner(chat_id: int, msg_id: int, cb_data: str, mini_u
             text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
             edit_card(chat_id, msg_id, text, markup)
             return
-        next_date = (datetime.strptime(item["date"], "%Y-%m-%d").date() + timedelta(days=1)).isoformat()
+        try:
+            next_date = (datetime.strptime(str(item.get("date", "")), "%Y-%m-%d").date() + timedelta(days=1)).isoformat()
+        except (ValueError, TypeError):
+            text, markup = diary_engine.get_diary_detail_card(item["id"], mini_app_url=mini_url)
+            edit_card(chat_id, msg_id, f"<b>[!] Некорректная дата записи.</b>\n\n{text}", markup)
+            return
         try:
             updated = diary_engine.update_entry(item["id"], {"date": next_date}, force=False)
             if updated:
@@ -3047,7 +3064,12 @@ def _handle_diary_callback_inner(chat_id: int, msg_id: int, cb_data: str, mini_u
             text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
             edit_card(chat_id, msg_id, text, markup)
             return
-        start_dt = datetime.strptime(f"{item['date']} {item['start_time']}", "%Y-%m-%d %H:%M")
+        try:
+            start_dt = datetime.strptime(f"{item.get('date', '')} {item.get('start_time', '')}", "%Y-%m-%d %H:%M")
+        except (ValueError, TypeError):
+            text, markup = diary_engine.get_diary_detail_card(item["id"], mini_app_url=mini_url)
+            edit_card(chat_id, msg_id, f"<b>[!] Некорректная дата или время записи.</b>\n\n{text}", markup)
+            return
         now_naive = diary_engine.now_local().replace(tzinfo=None)
         if start_dt <= now_naive:
             edit_card(
@@ -3066,8 +3088,34 @@ def _handle_diary_callback_inner(chat_id: int, msg_id: int, cb_data: str, mini_u
             note_msg = "До начала меньше 30 мин — напоминание поставлено на время старта."
         else:
             note_msg = "Разовое напоминание за 30 минут до начала установлено."
-        rem_label = f"[Ежедневник #{item.get('seq', '?')}] {item.get('title', '')}"
-        rem_entry = add_reminder(rem_label, is_voice=False, custom_dt=rem_dt)
+        seq_tag = f"[Ежедневник #{item.get('seq', '?')}]"
+        rem_label = f"{seq_tag} {item.get('title', '')}"
+        target_str = rem_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+        rem_entry = None
+        try:
+            import reminders_module
+            from json_store import locked as _rem_locked
+            with _rem_locked(reminders_module.REMINDERS_FILE):
+                rems = reminders_module.load_reminders()
+                for idx, existing in enumerate(rems):
+                    if existing.get("status") == "pending" and str(existing.get("text", "")).startswith(seq_tag):
+                        if existing.get("target_datetime") == target_str:
+                            rem_entry = existing
+                            note_msg = "Напоминание для этой записи уже установлено на это время."
+                        else:
+                            rems[idx]["text"] = rem_label
+                            rems[idx]["target_timestamp"] = int(rem_dt.timestamp())
+                            rems[idx]["target_datetime"] = target_str
+                            reminders_module.save_reminders(rems)
+                            rem_entry = rems[idx]
+                            note_msg = "Время существующего напоминания для этой записи обновлено."
+                        break
+        except Exception:
+            rem_entry = None
+
+        if rem_entry is None:
+            rem_entry = add_reminder(rem_label, is_voice=False, custom_dt=rem_dt)
         edit_card(
             chat_id,
             msg_id,

@@ -891,17 +891,27 @@ def get_morning_briefing_card(user_name="Сергей"):
         cfg = email_security_guard.load_config()
         acc = cfg.get("accounts", {}).get("work", {})
         if acc:
-            mail = email_security_guard.DirectIMAP4_SSL(acc.get("imap_server", "imap.mail.ru"), acc.get("imap_port", 993), timeout=3)
-            mail.login(acc["email"], acc["app_password"])
-            res, data = mail.status("INBOX", "(MESSAGES UNSEEN)")
-            status_str = data[0].decode("utf-8")
-            mail.logout()
-            m_unseen = re.search(r"UNSEEN\s+(\d+)", status_str)
-            m_tot = re.search(r"MESSAGES\s+(\d+)", status_str)
-            u_cnt = int(m_unseen.group(1)) if m_unseen else 0
-            t_cnt = int(m_tot.group(1)) if m_tot else 0
-            badge = f"<b>{u_cnt} новых!</b>" if u_cnt > 0 else "нет новых"
-            night_events_lines.append(f"• <b>Почта Mail.ru:</b> <code>vsr2023@internet.ru</code>: {badge} (всего: {t_cnt})")
+            mail = None
+            try:
+                mail = email_security_guard.DirectIMAP4_SSL(acc.get("imap_server", "imap.mail.ru"), acc.get("imap_port", 993), timeout=3)
+                mail.login(acc["email"], acc["app_password"])
+                res, data = mail.status("INBOX", "(MESSAGES UNSEEN)")
+                status_str = data[0].decode("utf-8")
+                m_unseen = re.search(r"UNSEEN\s+(\d+)", status_str)
+                m_tot = re.search(r"MESSAGES\s+(\d+)", status_str)
+                u_cnt = int(m_unseen.group(1)) if m_unseen else 0
+                t_cnt = int(m_tot.group(1)) if m_tot else 0
+                badge = f"<b>{u_cnt} новых!</b>" if u_cnt > 0 else "нет новых"
+                night_events_lines.append(f"• <b>Почта Mail.ru:</b> <code>vsr2023@internet.ru</code>: {badge} (всего: {t_cnt})")
+            finally:
+                if mail is not None:
+                    try:
+                        mail.logout()
+                    except Exception:
+                        try:
+                            mail.shutdown()
+                        except Exception:
+                            pass
     except Exception:
         night_events_lines.append("• <b>Почта Mail.ru:</b> <code>vsr2023@internet.ru</code>: В штатном режиме")
 
@@ -921,7 +931,7 @@ def get_morning_briefing_card(user_name="Сергей"):
     lines.append("")
 
     diary_today_lines = _format_diary_briefing_lines(today_iso, limit=5)
-    lines.append("<b>ЕЖЕДНЕВНИК НА СЕГОДНЯ (ПЛАВАЮЩИЕ):</b>")
+    lines.append("<b>ЕЖЕДНЕВНИК НА СЕГОДНЯ:</b>")
     lines.extend(diary_today_lines)
     lines.append("")
 

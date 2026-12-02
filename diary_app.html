@@ -622,7 +622,7 @@
     <div class="header">
       <div>
         <div class="brand-title">ВЕКТОР // ЕЖЕДНЕВНИК <span style="font-size:11px; color:var(--muted); font-weight:700;">v2.5.1-beta</span></div>
-        <div class="brand-sub" id="status-line">Загрузка расписания...</div>
+        <div class="brand-sub" id="status-line">Загрузка ежедневника...</div>
       </div>
       <button type="button" class="btn-primary" id="btn-open-add">+ ДОБАВИТЬ</button>
     </div>
@@ -714,7 +714,7 @@
       <div class="alert-banner" id="modal-error" style="display:none; margin:10px 0 0;"></div>
 
       <div class="modal-actions">
-        <button type="button" class="btn-save" id="btn-save-entry">Сохранить в расписание</button>
+        <button type="button" class="btn-save" id="btn-save-entry">Сохранить в ежедневник</button>
         <button type="button" class="btn-save" id="btn-force-entry" style="display:none; background:#FFD600; color:#000000;">Сохранить всё равно (с накладкой)</button>
         <button type="button" class="btn-danger" id="btn-delete-entry" style="display:none;">Удалить запись</button>
       </div>
@@ -943,16 +943,32 @@
       if (options.body && !headers['Content-Type']) {
         headers['Content-Type'] = 'application/json';
       }
+      const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 25000;
+      const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, timeoutMs) : null;
       try {
-        const resp = await fetch(url, Object.assign({}, options, { headers }));
+        const fetchOpts = Object.assign({}, options, { headers });
+        delete fetchOpts.timeoutMs;
+        if (ctrl && !fetchOpts.signal) fetchOpts.signal = ctrl.signal;
+        const resp = await fetch(url, fetchOpts);
         const data = await resp.json().catch(() => ({ ok: false, error: 'bad_response' }));
         return { status: resp.status, data };
-      } catch (_) {
-        return { status: 0, data: { ok: false, error: 'network_error', message: 'Нет связи с сервером' } };
+      } catch (err) {
+        const isTimeout = err && err.name === 'AbortError';
+        return {
+          status: 0,
+          data: {
+            ok: false,
+            error: isTimeout ? 'timeout' : 'network_error',
+            message: isTimeout ? 'Превышено время ожидания сервера' : 'Нет связи с сервером'
+          }
+        };
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
 
-    async function loadDiary() {
+    async function loadDiary(retryOnWake = true) {
       showError('');
       const reqSeq = ++state.loadSeq;
       const cacheKey = getCacheParamsKey();
@@ -965,8 +981,6 @@
         const cached = readCachedDiary(cacheKey);
         if (cached) {
           state.today = cached.data.today;
-          if (!state.selectedDate) state.selectedDate = cached.data.day.date;
-          if (!state.weekStart) state.weekStart = cached.data.week.week_start;
           state.data = cached.data;
           setCacheReadOnly(true);
           document.getElementById('status-line').textContent =
@@ -976,8 +990,15 @@
         }
       }
 
-      const { status, data } = await apiFetch(`/api/diary?${params.toString()}`);
+      let { status, data } = await apiFetch(`/api/diary?${params.toString()}`);
       if (reqSeq !== state.loadSeq) return;
+      if (retryOnWake && (status === 502 || status === 503 || status === 504 || data.error === 'timeout')) {
+        document.getElementById('status-line').textContent = 'Сервер просыпается, повтор...';
+        await new Promise(r => setTimeout(r, 1500));
+        if (reqSeq !== state.loadSeq) return;
+        ({ status, data } = await apiFetch(`/api/diary?${params.toString()}`));
+        if (reqSeq !== state.loadSeq) return;
+      }
       if (!data.ok || !data.day || !data.week) {
         if (status === 400 && data.error === 'invalid_date') {
           state.selectedDate = '';
@@ -990,23 +1011,23 @@
           renderWeekStrip();
           showError('Доступ разрешен только владельцу из Telegram Mini App (@vsr_guard_bot).');
           document.getElementById('status-line').textContent = 'Нет авторизации';
-        } else if (status === 0 || data.error === 'network_error') {
+        } else if (status === 0 || data.error === 'network_error' || data.error === 'timeout') {
           showError('Нет связи с сервером. Повторите попытку через пару секунд.');
           document.getElementById('status-line').textContent = state.isCachePreview ? 'Кэш (нет связи)' : 'Нет связи';
         } else {
-          showError(`Ошибка загрузки расписания (${data.error || status}).`);
+          showError(`Ошибка загрузки ежедневника (${data.error || status}).`);
           document.getElementById('status-line').textContent = state.isCachePreview ? 'Кэш (ошибка сервера)' : 'Ошибка загрузки';
         }
         if (!state.data) {
           const container = document.getElementById('view-container');
           container.innerHTML = `
             <div class="empty-box">
-              <div>Не удалось загрузить расписание.</div>
+              <div>Не удалось загрузить ежедневник.</div>
               <button type="button" class="btn-ghost" id="btn-retry-load" style="margin-top:12px;">Повторить загрузку</button>
             </div>
           `;
           const retryBtn = document.getElementById('btn-retry-load');
-          if (retryBtn) retryBtn.addEventListener('click', loadDiary);
+          if (retryBtn) retryBtn.addEventListener('click', () => loadDiary(false));
         }
         return;
       }
@@ -1033,9 +1054,10 @@
         strip.innerHTML = '';
         return;
       }
+      const activeSelDate = state.selectedDate || (state.data.day && state.data.day.date) || '';
       strip.innerHTML = state.data.week.days.map(d => {
         const isToday = d.date === state.today;
-        const isSel = d.date === state.selectedDate;
+        const isSel = d.date === activeSelDate;
         const cls = ['day-cell', isToday ? 'today' : '', isSel ? 'selected' : ''].filter(Boolean).join(' ');
         const trainDot = d.training_count > 0 ? '<span class="dot train"></span>' : '';
         const eventDot = d.event_count > 0 ? '<span class="dot event"></span>' : '';
@@ -1112,6 +1134,7 @@
           const allItems = [
             ...(state.data?.day?.entries || []),
             ...(state.data?.upcoming || []),
+            ...((state.data?.week?.days || []).flatMap(d => d.entries || [])),
           ];
           const found = allItems.find(x => x.id === id);
           if (found) openEditModal(found);

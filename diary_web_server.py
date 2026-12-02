@@ -88,6 +88,7 @@ def get_bot_token() -> str | None:
     if env_tok:
         return env_tok
     candidates = [
+        os.path.join(BASE_DIR, "vector_core_config.json"),
         os.path.join(BASE_DIR, "config.json"),
         os.path.join(BASE_DIR, "data_backup", "config.json"),
         os.path.expanduser("~/.config/antigravity-email/config.json"),

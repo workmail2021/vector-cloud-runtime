@@ -24,11 +24,40 @@ import ssl
 import fcntl
 import threading
 import html
+import logging
 from vector_bot import process_single_update, load_config, setup_bot_commands, AUTHORIZED_CHAT_ID
 from reminders_module import check_and_get_triggered_reminders
 from logger_engine import log_info, log_warning, log_error, get_recent_errors
 
+# Подавление избыточных логов urllib3 при штатных таймаутах long polling
+logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
+
 LOCK_FILE = "/tmp/vector_bot.lock"
+
+def handle_telegram_api_error(status_code: int, response_json: dict) -> float:
+    """
+    Интеллектуальная обработка кодов ответа Telegram Bot API.
+    Предотвращает спин-луп при конфликтах сессий, лимитах и падениях серверов Telegram.
+    Возвращает рекомендуемую задержку в секундах.
+    """
+    desc = response_json.get("description", "")
+    if status_code == 409:
+        log_warning("VectorPolling", "api_conflict", f"Telegram API 409 Conflict: {desc}. Ожидание 5с...")
+        return 5.0
+    elif status_code == 429:
+        retry_after = response_json.get("parameters", {}).get("retry_after", 10)
+        delay = float(max(retry_after, 5.0))
+        log_warning("VectorPolling", "rate_limit", f"Telegram API 429 Too Many Requests: retry_after={delay}с.")
+        return delay
+    elif status_code in (502, 503, 504):
+        log_warning("VectorPolling", "server_error", f"Telegram API {status_code} Server Error. Ожидание 3с...")
+        return 3.0
+    elif status_code == 401:
+        log_error("VectorPolling", "unauthorized", f"Telegram API 401 Unauthorized: неверный токен бота. Ожидание 30с...")
+        return 30.0
+    else:
+        log_warning("VectorPolling", "http_error", f"Telegram API HTTP {status_code}: {desc}. Пауза 2с.")
+        return 2.0
 
 def acquire_single_instance_lock():
     lock_file_fd = open(LOCK_FILE, "w")
@@ -37,7 +66,11 @@ def acquire_single_instance_lock():
         lock_file_fd.write(str(os.getpid()))
         lock_file_fd.flush()
         return lock_file_fd
-    except IOError:
+    except (IOError, OSError):
+        try:
+            lock_file_fd.close()
+        except Exception:
+            pass
         print("[!] [ВЕКТОР] Экземпляр бота уже активен в системе (PID lock удержан). Завершение дублирующего процесса.")
         sys.exit(0)
 
@@ -149,7 +182,6 @@ def autonomous_scheduler_247():
     last_weekly_week = ""
     last_backup_time = time.time()
     last_cleanup_time = time.time()
-    last_yandex_check_time = time.time()
     last_chat_sort_slot = ''
 
     time.sleep(15) # Пауза при запуске
@@ -203,15 +235,8 @@ def autonomous_scheduler_247():
                 except Exception as e:
                     log_error("AutonomousScheduler", "auto_cleanup", f"Ошибка очистки мусора: {e}", exc=e)
 
-            # 5. Ежедневный фоновый мониторинг отзывов на Яндекс.Картах (каждые 12-24 часа)
-            if time.time() - last_yandex_check_time >= 43200:
-                try:
-                    from yandex_maps_guard import check_and_record_new_yandex_reviews
-                    check_and_record_new_yandex_reviews()
-                    last_yandex_check_time = time.time()
-                    log_info("AutonomousScheduler", "yandex_reviews", "Плановый мониторинг отзывов Яндекс.Карт выполнен.")
-                except Exception as e:
-                    log_error("AutonomousScheduler", "yandex_reviews", f"Ошибка проверки отзывов Яндекс.Карт: {e}", exc=e)
+            # 5. Фоновый мониторинг отзывов Яндекс.Карт перенесен в профильный контур Boxing Lab
+            pass
 
             # 6. Автоматический разбор и зачистка чата Telegram (ОТКЛЮЧЕНО)
             # Примечание: фоновая зачистка чата по расписанию отключена, чтобы не удалять диалог
@@ -295,7 +320,7 @@ def main_polling_loop():
                 params["offset"] = offset
 
             url = f"https://api.telegram.org/bot{token}/getUpdates"
-            resp = poll_session.get(url, params=params, timeout=25)
+            resp = poll_session.get(url, params=params, timeout=35)
             if resp.status_code == 200:
                 res = resp.json()
                 if res.get("ok") and res.get("result"):
@@ -303,6 +328,13 @@ def main_polling_loop():
                         update_id = update["update_id"]
                         offset = update_id + 1
                         executor.submit(_worker_process_update, update)
+            else:
+                try:
+                    err_json = resp.json()
+                except Exception:
+                    err_json = {"description": resp.text[:200]}
+                delay = handle_telegram_api_error(resp.status_code, err_json)
+                time.sleep(delay)
 
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, socket.timeout, ConnectionResetError) as net_e:
             time.sleep(0.1)
