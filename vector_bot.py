@@ -1266,9 +1266,8 @@ def get_antigravity_limits_markup():
 def get_main_dashboard_markup():
     return {
         "inline_keyboard": [
-            [{"text": "Ежедневник (Mini App)", "web_app": {"url": get_diary_mini_app_url()}}],
-            [{"text": "ИИ-Секретарь", "callback_data": "nav_secretary"}, {"text": "Задачи", "callback_data": "nav_tasks"}],
-            [{"text": "Заметки", "callback_data": "nav_notes"}, {"text": "Пароли", "callback_data": "nav_pass"}],
+            [{"text": "Открыть Вектор", "web_app": {"url": get_diary_mini_app_url()}}],
+            [{"text": "ИИ-Секретарь", "callback_data": "nav_secretary"}, {"text": "Пароли", "callback_data": "nav_pass"}],
             [{"text": "Почта", "callback_data": "nav_mail"}],
             [{"text": "Поиск", "callback_data": "nav_search"}, {"text": "Утренний Фокус", "callback_data": "nav_briefing"}]
         ]
@@ -1485,10 +1484,8 @@ def get_mail_markup():
 def get_main_dashboard_text():
     return (
         f"<b>ВЕКТОР • МЕНЮ</b> <code>{VECTOR_RELEASE}</code>\n\n"
-        "• <b>Ежедневник</b> — плавающие тренировки, дела и Mini App планировщик\n"
+        "• <b>Открыть Вектор</b> — ежедневник, задачи и заметки в Mini App\n"
         "• <b>ИИ-Секретарь</b> — голосовой ввод и быстрые ответы\n"
-        "• <b>Задачи</b> — списки дел, чек-листы и поручения\n"
-        "• <b>Заметки</b> — база знаний по 3 папкам (Спорт, Работа, Общее)\n"
         "• <b>Пароли</b> — защищенный сейф логинов и ключей\n"
         "• <b>Почта</b> — входящие письма и уведомления\n\n"
         "<i>Выберите нужный раздел или надиктуйте голос:</i>"
@@ -3132,7 +3129,7 @@ def setup_bot_commands():
         {
             "menu_button": {
                 "type": "web_app",
-                "text": "Ежедневник",
+                "text": "Открыть Вектор",
                 "web_app": {"url": get_diary_mini_app_url()},
             }
         },
