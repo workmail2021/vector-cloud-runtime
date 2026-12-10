@@ -3,7 +3,6 @@
 Фоновый слушатель (Polling Daemon) для бота ВЕКТОР в Telegram.
 Оснащен:
 - Блокировкой одиночного экземпляра (Single Instance Lock via fcntl)
-- 24/7 Фоновым стражем умных напоминаний (Reminders Watchdog Thread)
 - Авто-переподключением при смене Wi-Fi и перезагрузке
 """
 
@@ -27,7 +26,6 @@ import threading
 import html
 import logging
 from vector_bot import process_single_update, load_config, setup_bot_commands, AUTHORIZED_CHAT_ID
-from reminders_module import acknowledge_reminder_delivery, check_and_get_triggered_reminders
 from logger_engine import log_info, log_warning, log_error, get_recent_errors
 
 # Подавление избыточных логов urllib3 при штатных таймаутах long polling
@@ -92,74 +90,6 @@ def wait_for_network_connectivity(max_wait_seconds=60):
             time.sleep(2)
     print("[!] [ВЕКТОР] Сеть не ответила вовремя, запуск в фоновом режиме с авто-повтором.")
     return False
-
-def reminders_watchdog_loop(token):
-    """ Фоновый поток 24/7: проверяет наступление времени напоминаний и шлет срочные алармы """
-    print("[*] [ВЕКТОР] Фоновый страж напоминаний 24/7 активирован!")
-    while True:
-        try:
-            triggered = check_and_get_triggered_reminders(include_pending=True)
-            if triggered:
-                for r in triggered:
-                    task = html.escape(r.get("text", "Без названия"))
-                    dt = r.get("target_datetime", "")
-                    ev_dt = r.get("event_datetime", dt)
-                    adv = r.get("advance_desc", "")
-                    r_id = r.get("id")
-                    
-                    if adv:
-                        alert_text = (
-                            f"<b>ВНИМАНИЕ! ЗАБЛАГОВРЕМЕННОЕ НАПОМИНАНИЕ ({adv})!</b>\n\n"
-                            f"<b>Событие:</b> <code>{task}</code>\n"
-                            f"<b>Начало:</b> <b>{ev_dt}</b> (<i>через {adv.replace('за ','')}</i>)\n\n"
-                            f"<i>Пора выезжать / готовиться! Выберите действие:</i>"
-                        )
-                        btn_rows = [
-                            [
-                                {"text": "Выполнено", "callback_data": f"remind_done_{r_id}"},
-                                {"text": "Напомнить в начале", "callback_data": f"remind_at_event_{r_id}"}
-                            ],
-                            [
-                                {"text": "Отложить на 1 час", "callback_data": f"remind_snooze_60_{r_id}"},
-                                {"text": "На завтра утро", "callback_data": f"remind_snooze_tomorrow_{r_id}"}
-                            ]
-                        ]
-                    else:
-                        alert_text = (
-                            f"<b>ВНИМАНИЕ! СРАБОТАЛО НАПОМИНАНИЕ!</b>\n\n"
-                            f"<b>Задача:</b> <code>{task}</code>\n"
-                            f"<b>Время:</b> <b>{dt}</b> (<i>прямо сейчас!</i>)\n\n"
-                            f"<i>Что сделать с напоминанием?</i>"
-                        )
-                        btn_rows = [
-                            [
-                                {"text": "Выполнено", "callback_data": f"remind_done_{r_id}"},
-                                {"text": "Отложить на 1 час", "callback_data": f"remind_snooze_60_{r_id}"}
-                            ],
-                            [
-                                {"text": "На завтра утро (09:00)", "callback_data": f"remind_snooze_tomorrow_{r_id}"},
-                                {"text": "Удалить", "callback_data": f"remind_del_{r_id}"}
-                            ]
-                        ]
-                    markup = {"inline_keyboard": btn_rows}
-                    data = {
-                        "chat_id": AUTHORIZED_CHAT_ID,
-                        "text": alert_text,
-                        "parse_mode": "HTML",
-                        "reply_markup": json.dumps(markup)
-                    }
-                    post_data = urllib.parse.urlencode(data).encode("utf-8")
-                    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=post_data)
-                    with urllib.request.urlopen(req, timeout=10) as resp:
-                        if not json.load(resp).get("ok"):
-                            continue
-                    acknowledge_reminder_delivery(r)
-                    log_info("RemindersWatchdog", "trigger", f"Напоминание #{r_id} отправлено: {r.get('text')}")
-                    print(f"[*] [ВЕКТОР] Сработало напоминание #{r_id}: '{r.get('text')}' — аларм отправлен в Telegram!")
-        except Exception as err:
-            log_error("RemindersWatchdog", "reminders_watchdog_loop", f"Ошибка проверки напоминаний: {err}", exc=err)
-        time.sleep(5)
-
 
 def ai_model_health_watchdog_loop():
     """ Фоновый поток: периодически проверяет статус доступности модели OpenAI GPT-5 (каждые 15 минут) """
@@ -300,12 +230,6 @@ def main_polling_loop():
     if not token:
         print("Ошибка: Токен Telegram не найден в конфигурации.")
         return
-
-    # ────────────────────────────────────────────────────────────────
-    # ПРИМЕЧАНИЕ: Напоминания (reminders) обрабатываются исключительно
-    # в background_engine.py (worker_reminders) для исключения двойных
-    # уведомлений. Здесь watchdog НЕ запускается.
-    # ────────────────────────────────────────────────────────────────
 
     # Запуск фонового стража доступности ИИ-моделей (GPT-5 / Gemini)
     t_ai = threading.Thread(target=ai_model_health_watchdog_loop, daemon=True)

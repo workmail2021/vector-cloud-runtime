@@ -1348,7 +1348,6 @@ def get_diary_detail_card(entry_id: str, mini_app_url: str | None = None, path: 
         ],
         [
             {"text": "Перенести", "callback_data": _safe_cb_ref("diary_move_", item)},
-            {"text": "Напомнить за 30 мин", "callback_data": _safe_cb_ref("diary_remind30_", item)},
         ],
         [
             {"text": flip_lbl, "callback_data": _safe_cb_ref("diary_flip_", item)},

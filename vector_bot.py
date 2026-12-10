@@ -235,20 +235,6 @@ def _get_video_analyzer():
                 pass
     return process_video_upload, process_image_upload, analyze_boxing_technique
 
-from reminders_module import (
-    get_reminders_dashboard_text,
-    get_reminders_dashboard_markup,
-    get_reminder_detail_text,
-    get_reminder_detail_markup,
-    add_reminder,
-    snooze_reminder,
-    snooze_reminder_tomorrow,
-    set_reminder_to_event_time,
-    complete_reminder,
-    delete_reminder,
-    format_time_remaining,
-    parse_reminder_text
-)
 from logger_engine import log_info, log_warning, log_error, get_recent_errors, get_flight_summary
 from construction_control_module import (
     get_construction_dashboard_text,
@@ -1283,7 +1269,7 @@ def get_main_dashboard_markup():
             [{"text": "Ежедневник (Mini App)", "web_app": {"url": get_diary_mini_app_url()}}],
             [{"text": "ИИ-Секретарь", "callback_data": "nav_secretary"}, {"text": "Задачи", "callback_data": "nav_tasks"}],
             [{"text": "Заметки", "callback_data": "nav_notes"}, {"text": "Пароли", "callback_data": "nav_pass"}],
-            [{"text": "Напоминания", "callback_data": "nav_remind"}, {"text": "Почта", "callback_data": "nav_mail"}],
+            [{"text": "Почта", "callback_data": "nav_mail"}],
             [{"text": "Поиск", "callback_data": "nav_search"}, {"text": "Утренний Фокус", "callback_data": "nav_briefing"}]
         ]
     }
@@ -1504,7 +1490,6 @@ def get_main_dashboard_text():
         "• <b>Задачи</b> — списки дел, чек-листы и поручения\n"
         "• <b>Заметки</b> — база знаний по 3 папкам (Спорт, Работа, Общее)\n"
         "• <b>Пароли</b> — защищенный сейф логинов и ключей\n"
-        "• <b>Напоминания</b> — контроль дедлайнов и важных встреч\n"
         "• <b>Почта</b> — входящие письма и уведомления\n\n"
         "<i>Выберите нужный раздел или надиктуйте голос:</i>"
     )
@@ -2609,54 +2594,6 @@ def handle_callback(cb):
         answer_cb_async(cb_id)
         c_name = cb_data.replace("cf_ren_", "")
         edit_card(chat_id, msg_id, f"<b>ПЕРЕИМЕНОВАНИЕ ПАПКИ «{c_name}»</b>\n\nНапишите в чат или надиктуйте голосом:\n<code>Переименуй папку {c_name} в НовоеНазвание</code>", get_cloud_manage_folders_markup())
-    elif cb_data == "nav_remind":
-        edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
-    elif cb_data.startswith("remind_detail_"):
-        r_id = safe_int(cb_data.replace("remind_detail_", ""))
-        if r_id is not None:
-            edit_card(chat_id, msg_id, get_reminder_detail_text(r_id), get_reminder_detail_markup(r_id))
-    elif cb_data.startswith("remind_snooze_15_"):
-        r_id = safe_int(cb_data.replace("remind_snooze_15_", ""))
-        if r_id is not None:
-            r = snooze_reminder(r_id, 15)
-            if r:
-                edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} отложено на 15 минут!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>\nНовое время: <b>{r.get('target_datetime','')}</b>", get_reminder_detail_markup(r_id))
-            else:
-                edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
-    elif cb_data.startswith("remind_snooze_60_"):
-        r_id = safe_int(cb_data.replace("remind_snooze_60_", ""))
-        if r_id is not None:
-            r = snooze_reminder(r_id, 60)
-            if r:
-                edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} отложено на 1 час!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>\nНовое время: <b>{r.get('target_datetime','')}</b>", get_reminder_detail_markup(r_id))
-            else:
-                edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
-    elif cb_data.startswith("remind_snooze_tomorrow_"):
-        r_id = safe_int(cb_data.replace("remind_snooze_tomorrow_", ""))
-        if r_id is not None:
-            r = snooze_reminder_tomorrow(r_id, 9)
-            if r:
-                edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} перенесено на завтра!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>\nНовое время: <b>{r.get('target_datetime','')}</b> (09:00 MSK)\n\n<i>Оно включено в утренний брифинг.</i>", get_reminder_detail_markup(r_id))
-            else:
-                edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
-    elif cb_data.startswith("remind_at_event_"):
-        r_id = safe_int(cb_data.replace("remind_at_event_", ""))
-        if r_id is not None:
-            r = set_reminder_to_event_time(r_id)
-            if r:
-                edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} переведено на момент начала встречи ({r.get('target_datetime','')})!</b>\n\nЗадача: <code>{html.escape(r.get('text',''))}</code>", get_reminder_detail_markup(r_id))
-            else:
-                edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
-    elif cb_data.startswith("remind_done_"):
-        r_id = safe_int(cb_data.replace("remind_done_", ""))
-        if r_id is not None:
-            complete_reminder(r_id)
-            edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} выполнено и закрыто!</b>\n\n" + get_reminders_dashboard_text(), get_reminders_dashboard_markup())
-    elif cb_data.startswith("remind_del_"):
-        r_id = safe_int(cb_data.replace("remind_del_", ""))
-        if r_id is not None:
-            delete_reminder(r_id)
-            edit_card(chat_id, msg_id, f"<b>Напоминание #{r_id} удалено.</b>\n\n" + get_reminders_dashboard_text(), get_reminders_dashboard_markup())
     elif cb_data == "nav_sec_wifi":
         text = get_wifi_security_report()
         edit_card(chat_id, msg_id, text, get_wifi_markup())
@@ -2794,17 +2731,6 @@ def handle_callback(cb):
             n_id = save_note(last_exec.get("raw_text", ""), note_type="голос", category=last_exec.get("category", "Общее"))
             answer_cb_async(cb_id, text=f"Заметка #{n_id} сохранена!")
             edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
-    elif cb_data == "exec_save_remind":
-        last_exec = LAST_EXECUTIVE_SUMMARY.get(chat_id)
-        if last_exec:
-            raw_t = last_exec.get("raw_text", "")
-            entry = add_reminder(raw_t, is_voice=True)
-            if entry:
-                answer_cb_async(cb_id, text=f"Напоминание установлено: {entry.get('target_datetime', '')}")
-            else:
-                entry = add_reminder(f"Напомни через 30 минут {last_exec.get('summary', 'проверить задачу')}", is_voice=True)
-                answer_cb_async(cb_id, text="Напоминание установлено на 30 мин!")
-            edit_card(chat_id, msg_id, get_reminders_dashboard_text(), get_reminders_dashboard_markup())
     elif cb_data == "exec_save_channel":
         last_exec = LAST_EXECUTIVE_SUMMARY.get(chat_id)
         if last_exec:
@@ -2926,7 +2852,6 @@ def handle_callback(cb):
             "• <b>Задачи:</b> Чек-листы и списки дел с отметкой выполнения в 1 клик.\n"
             "• <b>Пароли:</b> Надежный сейф для быстрого копирования логинов и паролей.\n"
             "• <b>Поиск:</b> Мгновенный поиск любого слова по всей вашей базе.\n"
-            "• <b>Напоминания:</b> Уведомления о важных встречах и событиях.\n"
             "• <b>Облачное хранилище:</b> Документы, файлы и резервные копии 24/7.\n"
             "• <b>Почта:</b> Удобный доступ к ящику Mail.ru прямо из Telegram.\n"
             "• <b>Кибербезопасность (/security):</b> Центр защиты 24/7, экспресс-аудит, Wi-Fi сканер, сессии Telegram и права 0600.\n"
@@ -3059,84 +2984,6 @@ def _handle_diary_callback_inner(chat_id: int, msg_id: int, cb_data: str, mini_u
             _create_diary_draft_preview(chat_id, draft, msg_id=msg_id)
         return
 
-    if cb_data.startswith("diary_remind30_"):
-        ref = cb_data[len("diary_remind30_"):].strip()
-        item = diary_engine.get_entry_by_ref(ref)
-        if not item:
-            text, markup = diary_engine.get_diary_day_card(diary_engine.today_iso(), mini_app_url=mini_url)
-            edit_card(chat_id, msg_id, text, markup)
-            return
-        try:
-            start_dt = datetime.strptime(f"{item.get('date', '')} {item.get('start_time', '')}", "%Y-%m-%d %H:%M")
-        except (ValueError, TypeError):
-            text, markup = diary_engine.get_diary_detail_card(item["id"], mini_app_url=mini_url)
-            edit_card(chat_id, msg_id, f"<b>[!] Некорректная дата или время записи.</b>\n\n{text}", markup)
-            return
-        now_naive = diary_engine.now_local().replace(tzinfo=None)
-        if start_dt <= now_naive:
-            edit_card(
-                chat_id,
-                msg_id,
-                (
-                    f"<b>[!] Время записи #{item.get('seq', '?')} уже прошло.</b>\n"
-                    f"Дата и время: <code>{item['date']} {item['start_time']}</code>"
-                ),
-                {"inline_keyboard": [[{"text": "« К записи", "callback_data": diary_engine._safe_cb_ref("diary_detail_", item)}]]},
-            )
-            return
-        rem_dt = start_dt - timedelta(minutes=30)
-        if rem_dt <= now_naive:
-            rem_dt = start_dt
-            note_msg = "До начала меньше 30 мин — напоминание поставлено на время старта."
-        else:
-            note_msg = "Разовое напоминание за 30 минут до начала установлено."
-        seq_tag = f"[Ежедневник #{item.get('seq', '?')}]"
-        rem_label = f"{seq_tag} {item.get('title', '')}"
-        target_str = rem_dt.strftime("%Y-%m-%d %H:%M:%S")
-
-        rem_entry = None
-        try:
-            import reminders_module
-            from json_store import locked as _rem_locked
-            with _rem_locked(reminders_module.REMINDERS_FILE):
-                rems = reminders_module.load_reminders()
-                for idx, existing in enumerate(rems):
-                    if existing.get("status") == "pending" and str(existing.get("text", "")).startswith(seq_tag):
-                        if existing.get("target_datetime") == target_str:
-                            rem_entry = existing
-                            note_msg = "Напоминание для этой записи уже установлено на это время."
-                        else:
-                            rems[idx]["text"] = rem_label
-                            rems[idx]["target_timestamp"] = int(rem_dt.timestamp())
-                            rems[idx]["target_datetime"] = target_str
-                            reminders_module.save_reminders(rems)
-                            rem_entry = rems[idx]
-                            note_msg = "Время существующего напоминания для этой записи обновлено."
-                        break
-        except Exception:
-            rem_entry = None
-
-        if rem_entry is None:
-            rem_entry = add_reminder(rem_label, is_voice=False, custom_dt=rem_dt)
-        edit_card(
-            chat_id,
-            msg_id,
-            (
-                f"<b>НАПОМИНАНИЕ #{rem_entry['id']} УСТАНОВЛЕНО</b>\n"
-                "────────────────────────────────────────\n"
-                f"<b>Запись:</b> {html.escape(item.get('title', ''))}\n"
-                f"<b>Сигнал:</b> <code>{rem_entry['target_datetime']}</code>\n"
-                f"<i>{note_msg}</i>"
-            ),
-            {
-                "inline_keyboard": [
-                    [{"text": "« К записи", "callback_data": diary_engine._safe_cb_ref("diary_detail_", item)}],
-                    [{"text": "Все напоминания", "callback_data": "nav_remind"}, {"text": "« В Меню", "callback_data": "nav_main"}],
-                ]
-            },
-        )
-        return
-
     if cb_data.startswith("diary_move_"):
         entry_id = cb_data[len("diary_move_"):].strip()
         item = diary_engine.get_entry_by_ref(entry_id)
@@ -3265,7 +3112,6 @@ def setup_bot_commands():
         {"command": "secretary", "description": "ИИ-Секретарь"},
         {"command": "tasks", "description": "Задачи и дела"},
         {"command": "notes", "description": "База заметок (3 папки)"},
-        {"command": "reminders", "description": "Умные напоминания"},
         {"command": "passwords", "description": "Сейф паролей Vault"},
         {"command": "mail", "description": "Почта Mail.ru"},
         {"command": "work", "description": "Направление Работа"},
@@ -3300,13 +3146,12 @@ def setup_bot_commands():
         "• Задачи — списки дел, чек-листы и поручения\n"
         "• Заметки — база знаний по 3 папкам (Спорт, Работа, Общее)\n"
         "• Пароли — защищенный сейф логинов и ключей\n"
-        "• Напоминания — контроль дедлайнов и важных встреч\n"
         "• Почта — входящие письма и уведомления"
     )
     send_api_request("setMyDescription", {"description": desc})
     send_api_request("setMyDescription", {"description": desc, "language_code": "ru"})
 
-    short_desc = "Персональный исполнительный ИИ-ассистент: голосовой ввод, заметки, задачи, пароли, напоминания и почта."
+    short_desc = "Персональный исполнительный ИИ-ассистент: голосовой ввод, заметки, задачи, пароли и почта."
     send_api_request("setMyShortDescription", {"short_description": short_desc})
     send_api_request("setMyShortDescription", {"short_description": short_desc, "language_code": "ru"})
 
@@ -3614,7 +3459,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
                 send_telegram_file(
                     sender_chat_id,
                     zip_file,
-                    caption="<b>Полный архив базы данных экосистемы ВЕКТОР + BOXING LAB</b>\n\nВключает: <code>tasks.json</code>, <code>notes.json</code>, <code>diary.json</code>, <code>athletes_db.json</code>, <code>reminders.json</code>."
+                    caption="<b>Полный архив базы данных экосистемы ВЕКТОР + BOXING LAB</b>\n\nВключает: <code>tasks.json</code>, <code>notes.json</code>, <code>diary.json</code>, <code>athletes_db.json</code>."
                 )
             finally:
                 try:
@@ -3689,9 +3534,6 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
     elif text_lower in ["/passwords", "пароли"]:
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": get_passwords_text(), "parse_mode": "HTML", "reply_markup": get_back_button_markup()})
         return
-    elif text_lower in ["/reminders", "/напоминания", "напоминания"]:
-        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": get_reminders_dashboard_text(), "parse_mode": "HTML", "reply_markup": get_reminders_dashboard_markup()})
-        return
     elif text_lower in ["/cloud", "/облако", "облако", "облачное хранилище"]:
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": get_cloud_dashboard_text(), "parse_mode": "HTML", "reply_markup": get_cloud_dashboard_markup()})
         return
@@ -3710,7 +3552,6 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             "• <b>Задачи:</b> Чек-листы и списки дел с отметкой выполнения в 1 клик.\n"
             "• <b>Пароли:</b> Надежный сейф для быстрого копирования логинов и паролей.\n"
             "• <b>Поиск:</b> Мгновенный поиск любого слова по всей вашей базе.\n"
-            "• <b>Напоминания:</b> Уведомления о важных встречах и событиях.\n"
             "• <b>Облачное хранилище:</b> Документы, файлы и резервные копии 24/7.\n"
             "• <b>Почта:</b> Удобный доступ к ящику Mail.ru прямо из Telegram.\n"
             "• <b>Кибербезопасность (/security):</b> Центр защиты 24/7, экспресс-аудит, Wi-Fi сканер, сессии Telegram и права 0600.\n"
@@ -3897,42 +3738,6 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": res_text, "parse_mode": "HTML"})
         return
 
-    # 6.5 УМНОЕ УДАЛЕНИЕ НАПОМИНАНИЙ
-    elif any(kw in text_lower for kw in ["удали напоминание", "удалить напоминание", "стереть напоминание", "убрать напоминание", "сними напоминание"]):
-        m = re.search(r'\d+', text)
-        if m:
-            r_id = int(m.group(0))
-            if delete_reminder(r_id):
-                res_text = f"<b>Напоминание #{r_id} успешно удалено!</b>"
-                send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": res_text, "parse_mode": "HTML", "reply_markup": get_reminders_dashboard_markup()})
-            else:
-                send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": f"[!] Напоминание #{r_id} не найдено или уже выполнено.", "parse_mode": "HTML"})
-        else:
-            send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": "[!] Укажите номер напоминания, например: <code>Удали напоминание 1</code>", "parse_mode": "HTML"})
-        return
-
-    # 8. УМНЫЕ НАПОМИНАНИЯ И ТАЙМЕРЫ 5.0 (NLP-распознавание дат, встреч, времени и интервалов)
-    elif any(kw in text_lower for kw in ["напомни", "напомнить", "поставь напоминание", "создай напоминание", "у меня встреча", "у меня встречи", "встреча ", "встречи "]) or re.search(r'\b\d{1,2}-\d{1,2}[.:]\d{2}\b', text_lower) or re.search(r'\bчерез\s+\d+\s*(?:мин|час|дн)', text_lower):
-        entry = add_reminder(text, is_voice=is_voice)
-        rem_str = format_time_remaining(entry["target_timestamp"])
-        task_html = html.escape(entry["text"])
-        dt_str = entry["target_datetime"]
-        
-        confirm_text = (
-            f"<b>НАПОМИНАНИЕ #{entry['id']} УСТАНОВЛЕНО!</b>\n\n"
-            f"<b>Задача:</b> <code>{task_html}</code>\n"
-            f"<b>Время сигнала:</b> <b>{dt_str}</b>\n"
-            f"<b>До сигнала:</b> <i>{rem_str}</i>\n\n"
-            f"<i>ИИ-Вектор пришлет вам сигнал точно в срок!</i>"
-        )
-        markup = {
-            "inline_keyboard": [
-                [{"text": f"Открыть #{entry['id']}", "callback_data": f"remind_detail_{entry['id']}"}],
-                [{"text": "Все напоминания", "callback_data": "nav_remind"}, {"text": "« В Меню", "callback_data": "nav_main"}]
-            ]
-        }
-        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": confirm_text, "parse_mode": "HTML", "reply_markup": markup})
-        return
     # 8.0 УПРАВЛЕНИЕ ПАПКАМИ ОБЛАКА (Создать, переименовать, удалить)
     ok_folder, folder_msg = handle_cloud_folder_nlp(text)
     if ok_folder:

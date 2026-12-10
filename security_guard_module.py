@@ -321,7 +321,7 @@ def get_cyber_security_dashboard_text() -> str:
     proj_dir = os.path.dirname(os.path.abspath(__file__))
     
     # 1. Проверка прав основных баз
-    files_to_check = ["notes.json", "tasks.json", "vault.json.enc", "reminders.json"]
+    files_to_check = ["notes.json", "tasks.json", "vault.json.enc"]
     all_600 = True
     for fn in files_to_check:
         fp = os.path.join(proj_dir, fn)
