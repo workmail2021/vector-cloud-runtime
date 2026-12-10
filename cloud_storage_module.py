@@ -840,11 +840,23 @@ def get_cloud_channel():
     return None
 
 def set_cloud_channel(channel_identifier):
-    os.makedirs(CLOUD_BASE_DIR, exist_ok=True)
+    from json_store import atomic_write_json
+
     clean_chan = channel_identifier.strip()
-    with open(CHANNEL_CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump({"channel": clean_chan, "updated": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False, indent=2)
+    if not clean_chan:
+        return False, "Укажите канал для привязки."
+    payload = {"channel": clean_chan, "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
+    failed = []
+    for path in dict.fromkeys((CHANNEL_CONFIG_FILE, MIRROR_CHANNEL_CONFIG_FILE)):
+        try:
+            atomic_write_json(path, payload)
+            os.chmod(path, 0o600)
+        except OSError:
+            failed.append(path)
+    if failed:
+        return False, "Не удалось сохранить все копии настройки канала. Проверьте права на запись."
     return True, f"Канал «{clean_chan}» успешно привязан к Облачному хранилищу!"
+
 
 def get_cloud_hashtag(category):
     c = str(category).lower()

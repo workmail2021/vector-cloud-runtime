@@ -32,7 +32,7 @@ BACKUP_DIR = os.path.join(PROJECT_ROOT, "data_backup")
 
 # Подключение модулей экосистемы
 try:
-    from reminders_module import check_and_get_triggered_reminders, load_reminders
+    from reminders_module import acknowledge_reminder_delivery, check_and_get_triggered_reminders, load_reminders
 except ImportError:
     check_and_get_triggered_reminders = None
     load_reminders = None
@@ -187,18 +187,15 @@ class BackgroundEngine:
         while self.is_running:
             try:
                 if check_and_get_triggered_reminders:
-                    triggered = check_and_get_triggered_reminders()
+                    triggered = check_and_get_triggered_reminders(include_pending=True)
                     self.stats["reminders_checked"] += 1
                     if triggered:
                         for r in triggered:
-                            self.stats["reminders_fired"] += 1
                             task = html.escape(r.get("text", "Без названия"))
                             dt = r.get("target_datetime", "")
                             ev_dt = r.get("event_datetime", dt)
                             adv = r.get("advance_desc", "")
                             r_id = r.get("id")
-
-                            send_desktop_notification("Напоминание Вектор", task, urgency="critical")
 
                             if adv:
                                 alert_text = (
@@ -238,7 +235,9 @@ class BackgroundEngine:
                                         ]
                                     ]
                                 }
-                            send_telegram_alert(alert_text, reply_markup=btn_rows)
+                            if send_telegram_alert(alert_text, reply_markup=btn_rows):
+                                acknowledge_reminder_delivery(r)
+                                self.stats["reminders_fired"] += 1
             except Exception as e:
                 self.stats["errors"] += 1
                 log_error(f"Ошибка в воркере напоминаний: {e}")

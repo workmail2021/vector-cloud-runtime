@@ -17,14 +17,15 @@ import datetime
 import re
 import html
 import subprocess
+from json_store import read_json, atomic_write_json, locked, JsonStoreError
 
 REMINDERS_FILE = "/home/home/Документы/2/reminders.json"
 BACKUP_DIR = "/home/home/Документы/2/data_backup"
 
 def init_reminders():
     if not os.path.exists(REMINDERS_FILE):
-        with open(REMINDERS_FILE, "w", encoding="utf-8") as f:
-            json.dump([], f, ensure_ascii=False, indent=2)
+        with locked(REMINDERS_FILE):
+            atomic_write_json(REMINDERS_FILE, [])
         try:
             os.chmod(REMINDERS_FILE, 0o600)
         except Exception:
@@ -34,33 +35,38 @@ def init_reminders():
 def load_reminders():
     init_reminders()
     try:
-        with open(REMINDERS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            for idx, item in enumerate(data, start=1):
-                if "id" not in item:
-                    item["id"] = idx
-            return data
+        data = read_json(REMINDERS_FILE, list)
+        for idx, item in enumerate(data, start=1):
+            if "id" not in item:
+                item["id"] = idx
+        return data
     except Exception:
+        backup_path = os.path.join(BACKUP_DIR, "reminders.json")
+        if os.path.exists(backup_path):
+            try:
+                data = read_json(backup_path, list)
+                for idx, item in enumerate(data, start=1):
+                    if "id" not in item:
+                        item["id"] = idx
+                return data
+            except Exception:
+                pass
         return []
 
 def save_reminders(reminders_list):
     init_reminders()
-    with open(REMINDERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(reminders_list, f, ensure_ascii=False, indent=2)
-    try:
-        os.chmod(REMINDERS_FILE, 0o600)
-    except Exception:
-        pass
-    try:
-        backup_path = os.path.join(BACKUP_DIR, "reminders.json")
-        with open(backup_path, "w", encoding="utf-8") as f:
-            json.dump(reminders_list, f, ensure_ascii=False, indent=2)
+    with locked(REMINDERS_FILE):
+        atomic_write_json(REMINDERS_FILE, reminders_list)
         try:
+            os.chmod(REMINDERS_FILE, 0o600)
+        except Exception:
+            pass
+        try:
+            backup_path = os.path.join(BACKUP_DIR, "reminders.json")
+            atomic_write_json(backup_path, reminders_list)
             os.chmod(backup_path, 0o600)
         except Exception:
             pass
-    except Exception:
-        pass
 
 def parse_reminder_text(text):
     """
@@ -257,8 +263,6 @@ def parse_reminder_text(text):
 
 def add_reminder(raw_text, is_voice=False, custom_dt=None):
     """ Добавляет новое умное напоминание с поддержкой заблаговременного оповещения """
-    reminders = load_reminders()
-    
     if custom_dt:
         trigger_dt = custom_dt
         event_dt = custom_dt
@@ -267,90 +271,97 @@ def add_reminder(raw_text, is_voice=False, custom_dt=None):
     else:
         trigger_dt, event_dt, advance_desc, clean_task = parse_reminder_text(raw_text)
 
-    new_id = max([r.get("id", 0) for r in reminders] + [0]) + 1
-    
-    entry = {
-        "id": new_id,
-        "text": clean_task,
-        "raw_text": raw_text,
-        "event_datetime": event_dt.strftime("%Y-%m-%d %H:%M:%S"),
-        "target_datetime": trigger_dt.strftime("%Y-%m-%d %H:%M:%S"),
-        "target_timestamp": trigger_dt.timestamp(),
-        "advance_desc": advance_desc,
-        "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "status": "pending",
-        "snooze_count": 0,
-        "type": "голос" if is_voice else "текст"
-    }
-    reminders.append(entry)
-    save_reminders(reminders)
-    return entry
+    with locked(REMINDERS_FILE):
+        reminders = load_reminders()
+        new_id = max([r.get("id", 0) for r in reminders] + [0]) + 1
+        
+        entry = {
+            "id": new_id,
+            "text": clean_task,
+            "raw_text": raw_text,
+            "event_datetime": event_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "target_datetime": trigger_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "target_timestamp": trigger_dt.timestamp(),
+            "advance_desc": advance_desc,
+            "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "status": "pending",
+            "snooze_count": 0,
+            "type": "голос" if is_voice else "текст"
+        }
+        reminders.append(entry)
+        save_reminders(reminders)
+        return entry
 
 def snooze_reminder(remind_id, minutes=15):
     """ Откладывает напоминание на N минут """
-    reminders = load_reminders()
-    for r in reminders:
-        if r.get("id") == remind_id:
-            new_dt = datetime.datetime.now() + datetime.timedelta(minutes=minutes)
-            r["target_datetime"] = new_dt.strftime("%Y-%m-%d %H:%M:%S")
-            r["target_timestamp"] = new_dt.timestamp()
-            r["status"] = "pending"
-            r["snooze_count"] = r.get("snooze_count", 0) + 1
-            save_reminders(reminders)
-            return r
-    return None
+    with locked(REMINDERS_FILE):
+        reminders = load_reminders()
+        for r in reminders:
+            if r.get("id") == remind_id:
+                new_dt = datetime.datetime.now() + datetime.timedelta(minutes=minutes)
+                r["target_datetime"] = new_dt.strftime("%Y-%m-%d %H:%M:%S")
+                r["target_timestamp"] = new_dt.timestamp()
+                r["status"] = "pending"
+                r["snooze_count"] = r.get("snooze_count", 0) + 1
+                save_reminders(reminders)
+                return r
+        return None
 
 def snooze_reminder_tomorrow(remind_id, hour=9):
     """ Откладывает напоминание на завтра утро (09:00) """
-    reminders = load_reminders()
-    for r in reminders:
-        if r.get("id") == remind_id:
-            now = datetime.datetime.now()
-            tomorrow_dt = (now + datetime.timedelta(days=1)).replace(hour=hour, minute=0, second=0, microsecond=0)
-            r["target_datetime"] = tomorrow_dt.strftime("%Y-%m-%d %H:%M:%S")
-            r["target_timestamp"] = tomorrow_dt.timestamp()
-            r["status"] = "pending"
-            r["snooze_count"] = r.get("snooze_count", 0) + 1
-            save_reminders(reminders)
-            return r
-    return None
+    with locked(REMINDERS_FILE):
+        reminders = load_reminders()
+        for r in reminders:
+            if r.get("id") == remind_id:
+                now = datetime.datetime.now()
+                tomorrow_dt = (now + datetime.timedelta(days=1)).replace(hour=hour, minute=0, second=0, microsecond=0)
+                r["target_datetime"] = tomorrow_dt.strftime("%Y-%m-%d %H:%M:%S")
+                r["target_timestamp"] = tomorrow_dt.timestamp()
+                r["status"] = "pending"
+                r["snooze_count"] = r.get("snooze_count", 0) + 1
+                save_reminders(reminders)
+                return r
+        return None
 
 def set_reminder_to_event_time(remind_id):
     """ Переводит напоминание на точный момент начала события """
-    reminders = load_reminders()
-    for r in reminders:
-        if r.get("id") == remind_id:
-            ev_dt_str = r.get("event_datetime", r.get("target_datetime"))
-            try:
-                ev_dt = datetime.datetime.strptime(ev_dt_str, "%Y-%m-%d %H:%M:%S")
-                r["target_datetime"] = ev_dt.strftime("%Y-%m-%d %H:%M:%S")
-                r["target_timestamp"] = ev_dt.timestamp()
-                r["advance_desc"] = ""
-                r["status"] = "pending"
-                save_reminders(reminders)
-                return r
-            except Exception:
-                pass
-    return None
+    with locked(REMINDERS_FILE):
+        reminders = load_reminders()
+        for r in reminders:
+            if r.get("id") == remind_id:
+                ev_dt_str = r.get("event_datetime", r.get("target_datetime"))
+                try:
+                    ev_dt = datetime.datetime.strptime(ev_dt_str, "%Y-%m-%d %H:%M:%S")
+                    r["target_datetime"] = ev_dt.strftime("%Y-%m-%d %H:%M:%S")
+                    r["target_timestamp"] = ev_dt.timestamp()
+                    r["advance_desc"] = ""
+                    r["status"] = "pending"
+                    save_reminders(reminders)
+                    return r
+                except Exception:
+                    pass
+        return None
 
 def complete_reminder(remind_id):
     """ Помечает напоминание как выполненное """
-    reminders = load_reminders()
-    for r in reminders:
-        if r.get("id") == remind_id:
-            r["status"] = "completed"
-            save_reminders(reminders)
-            return r
-    return None
+    with locked(REMINDERS_FILE):
+        reminders = load_reminders()
+        for r in reminders:
+            if r.get("id") == remind_id:
+                r["status"] = "completed"
+                save_reminders(reminders)
+                return r
+        return None
 
 def delete_reminder(remind_id):
     """ Удаляет напоминание из базы """
-    reminders = load_reminders()
-    new_list = [r for r in reminders if r.get("id") != remind_id]
-    if len(new_list) != len(reminders):
-        save_reminders(new_list)
-        return True
-    return False
+    with locked(REMINDERS_FILE):
+        reminders = load_reminders()
+        new_list = [r for r in reminders if r.get("id") != remind_id]
+        if len(new_list) != len(reminders):
+            save_reminders(new_list)
+            return True
+        return False
 
 def get_active_reminders():
     """ Возвращает список активных напоминаний """
@@ -473,19 +484,43 @@ def get_reminder_detail_markup(remind_id):
         ]
     }
 
-def check_and_get_triggered_reminders():
+def acknowledge_reminder_delivery(reminder):
+    with locked(REMINDERS_FILE):
+        reminders = load_reminders()
+        for item in reminders:
+            if (
+                item.get("telegram_pending")
+                and item.get("status") == "triggered"
+                and item.get("id") == reminder.get("id")
+                and item.get("target_timestamp") == reminder.get("target_timestamp")
+            ):
+                item.pop("telegram_pending", None)
+                save_reminders(reminders)
+                break
+
+
+def check_and_get_triggered_reminders(*, include_pending=False):
     """ Проверяет и возвращает наступившие напоминания для отправки аларма """
-    reminders = load_reminders()
-    now_ts = time.time()
-    triggered = []
-    
-    for r in reminders:
-        if r.get("status") == "pending" and r.get("target_timestamp", 0) <= now_ts:
-            r["status"] = "triggered"
-            triggered.append(r)
-            
+    with locked(REMINDERS_FILE):
+        reminders = load_reminders()
+        now_ts = time.time()
+        triggered = []
+        
+        for r in reminders:
+            if r.get("status") == "pending" and r.get("target_timestamp", 0) <= now_ts:
+                r["status"] = "triggered"
+                r["telegram_pending"] = True
+                triggered.append(r)
+                
+        if triggered:
+            save_reminders(reminders)
+
+        pending = [
+            r for r in reminders
+            if r.get("status") == "triggered" and r.get("telegram_pending")
+        ]
+
     if triggered:
-        save_reminders(reminders)
         for r in triggered:
             task_title = r.get("text", "Задача")
             try:
@@ -506,7 +541,7 @@ def check_and_get_triggered_reminders():
                 except Exception:
                     pass
                 
-    return triggered
+    return pending if include_pending else triggered
 
 if __name__ == "__main__":
     init_reminders()

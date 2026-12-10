@@ -301,6 +301,15 @@ def keep_alive_watchdog_loop():
             pass
         time.sleep(600)
 
+def retry_diary_redis_loop():
+    while True:
+        try:
+            diary_web_server.retry_diary_redis(REDIS_CLIENT)
+        except OSError as exc:
+            print(f"[!] Не удалось повторить запись ежедневника в Redis: {type(exc).__name__}")
+        time.sleep(15)
+
+
 def main():
     print("[*] ========================================================")
     print(f"[*] VECTOR BOT 2026 // 24/7 CLOUD AUTONOMOUS CONTAINER (PORT {PORT})")
@@ -312,7 +321,10 @@ def main():
     # 2. Запуск фонового Keep-Alive стража (предотвращает засыпание контейнера)
     threading.Thread(target=keep_alive_watchdog_loop, daemon=True).start()
 
-    # 2. Запуск защищенного HTTP сервера
+    if REDIS_CLIENT is not None:
+        threading.Thread(target=retry_diary_redis_loop, daemon=True).start()
+
+    # Запуск защищенного HTTP сервера
     host = "0.0.0.0" if os.environ.get("RENDER") or os.environ.get("PORT") else "127.0.0.1"
     server_address = (host, PORT)
     httpd = ThreadingHTTPServer(server_address, VectorCloudHandler)
