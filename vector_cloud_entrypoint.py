@@ -288,8 +288,8 @@ def keep_alive_watchdog_loop():
             utc_now = datetime.datetime.now(datetime.timezone.utc)
             msk_hour = (utc_now.hour + 3) % 24
             
-            # Активное окно с 06:00 до 22:00 MSK
-            if 6 <= msk_hour < 22:
+            # Активное окно с 06:00 до 23:59 MSK
+            if 6 <= msk_hour <= 23:
                 for target in [f"{service_url}/api/status", boxing_url]:
                     try:
                         req = urllib.request.Request(target, headers={"User-Agent": "VectorCloudSentinel/2.0"})
@@ -300,6 +300,15 @@ def keep_alive_watchdog_loop():
         except Exception:
             pass
         time.sleep(600)
+
+def retry_diary_redis_loop():
+    while True:
+        try:
+            diary_web_server.retry_diary_redis(REDIS_CLIENT)
+        except OSError as exc:
+            print(f"[!] Не удалось повторить запись ежедневника в Redis: {type(exc).__name__}")
+        time.sleep(15)
+
 
 def main():
     print("[*] ========================================================")
@@ -312,7 +321,10 @@ def main():
     # 2. Запуск фонового Keep-Alive стража (предотвращает засыпание контейнера)
     threading.Thread(target=keep_alive_watchdog_loop, daemon=True).start()
 
-    # 2. Запуск защищенного HTTP сервера
+    if REDIS_CLIENT is not None:
+        threading.Thread(target=retry_diary_redis_loop, daemon=True).start()
+
+    # Запуск защищенного HTTP сервера
     host = "0.0.0.0" if os.environ.get("RENDER") or os.environ.get("PORT") else "127.0.0.1"
     server_address = (host, PORT)
     httpd = ThreadingHTTPServer(server_address, VectorCloudHandler)

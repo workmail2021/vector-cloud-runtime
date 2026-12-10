@@ -17,18 +17,48 @@ import urllib.error
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from concurrent.futures import ThreadPoolExecutor
+import sqlite3
+from contextlib import closing
 import http.client
 import socket
 import ssl
 import fcntl
 import threading
 import html
+import logging
 from vector_bot import process_single_update, load_config, setup_bot_commands, AUTHORIZED_CHAT_ID
-from reminders_module import check_and_get_triggered_reminders
+from reminders_module import acknowledge_reminder_delivery, check_and_get_triggered_reminders
 from logger_engine import log_info, log_warning, log_error, get_recent_errors
 
+# Подавление избыточных логов urllib3 при штатных таймаутах long polling
+logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
+
 LOCK_FILE = "/tmp/vector_bot.lock"
+
+def handle_telegram_api_error(status_code: int, response_json: dict) -> float:
+    """
+    Интеллектуальная обработка кодов ответа Telegram Bot API.
+    Предотвращает спин-луп при конфликтах сессий, лимитах и падениях серверов Telegram.
+    Возвращает рекомендуемую задержку в секундах.
+    """
+    desc = response_json.get("description", "")
+    if status_code == 409:
+        log_warning("VectorPolling", "api_conflict", f"Telegram API 409 Conflict: {desc}. Ожидание 5с...")
+        return 5.0
+    elif status_code == 429:
+        retry_after = response_json.get("parameters", {}).get("retry_after", 10)
+        delay = float(max(retry_after, 5.0))
+        log_warning("VectorPolling", "rate_limit", f"Telegram API 429 Too Many Requests: retry_after={delay}с.")
+        return delay
+    elif status_code in (502, 503, 504):
+        log_warning("VectorPolling", "server_error", f"Telegram API {status_code} Server Error. Ожидание 3с...")
+        return 3.0
+    elif status_code == 401:
+        log_error("VectorPolling", "unauthorized", f"Telegram API 401 Unauthorized: неверный токен бота. Ожидание 30с...")
+        return 30.0
+    else:
+        log_warning("VectorPolling", "http_error", f"Telegram API HTTP {status_code}: {desc}. Пауза 2с.")
+        return 2.0
 
 def acquire_single_instance_lock():
     lock_file_fd = open(LOCK_FILE, "w")
@@ -37,7 +67,11 @@ def acquire_single_instance_lock():
         lock_file_fd.write(str(os.getpid()))
         lock_file_fd.flush()
         return lock_file_fd
-    except IOError:
+    except (IOError, OSError):
+        try:
+            lock_file_fd.close()
+        except Exception:
+            pass
         print("[!] [ВЕКТОР] Экземпляр бота уже активен в системе (PID lock удержан). Завершение дублирующего процесса.")
         sys.exit(0)
 
@@ -64,7 +98,7 @@ def reminders_watchdog_loop(token):
     print("[*] [ВЕКТОР] Фоновый страж напоминаний 24/7 активирован!")
     while True:
         try:
-            triggered = check_and_get_triggered_reminders()
+            triggered = check_and_get_triggered_reminders(include_pending=True)
             if triggered:
                 for r in triggered:
                     task = html.escape(r.get("text", "Без названия"))
@@ -117,7 +151,9 @@ def reminders_watchdog_loop(token):
                     post_data = urllib.parse.urlencode(data).encode("utf-8")
                     req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=post_data)
                     with urllib.request.urlopen(req, timeout=10) as resp:
-                        pass
+                        if not json.load(resp).get("ok"):
+                            continue
+                    acknowledge_reminder_delivery(r)
                     log_info("RemindersWatchdog", "trigger", f"Напоминание #{r_id} отправлено: {r.get('text')}")
                     print(f"[*] [ВЕКТОР] Сработало напоминание #{r_id}: '{r.get('text')}' — аларм отправлен в Telegram!")
         except Exception as err:
@@ -149,7 +185,7 @@ def autonomous_scheduler_247():
     last_weekly_week = ""
     last_backup_time = time.time()
     last_cleanup_time = time.time()
-    last_yandex_check_time = time.time()
+    last_diary_sync_time = 0.0
     last_chat_sort_slot = ''
 
     time.sleep(15) # Пауза при запуске
@@ -203,15 +239,17 @@ def autonomous_scheduler_247():
                 except Exception as e:
                     log_error("AutonomousScheduler", "auto_cleanup", f"Ошибка очистки мусора: {e}", exc=e)
 
-            # 5. Ежедневный фоновый мониторинг отзывов на Яндекс.Картах (каждые 12-24 часа)
-            if time.time() - last_yandex_check_time >= 43200:
+            # 5. Фоновая синхронизация Ежедневника с облаком (каждые 15 минут)
+            if os.environ.get("VECTOR_DISABLE_CLOUD_SYNC") != "1" and time.time() - last_diary_sync_time >= 900:
                 try:
-                    from yandex_maps_guard import check_and_record_new_yandex_reviews
-                    check_and_record_new_yandex_reviews()
-                    last_yandex_check_time = time.time()
-                    log_info("AutonomousScheduler", "yandex_reviews", "Плановый мониторинг отзывов Яндекс.Карт выполнен.")
+                    import diary_sync
+                    ok_sync, info_sync = diary_sync.sync_diary_bidirectional(timeout_sec=25, retries=1)
+                    last_diary_sync_time = time.time()
+                    if ok_sync:
+                        log_info("AutonomousScheduler", "diary_sync", f"Фоновая синхронизация ежедневника: {info_sync}")
                 except Exception as e:
-                    log_error("AutonomousScheduler", "yandex_reviews", f"Ошибка проверки отзывов Яндекс.Карт: {e}", exc=e)
+                    last_diary_sync_time = time.time()
+                    log_warning("AutonomousScheduler", "diary_sync", f"Ошибка синхронизации ежедневника: {e}")
 
             # 6. Автоматический разбор и зачистка чата Telegram (ОТКЛЮЧЕНО)
             # Примечание: фоновая зачистка чата по расписанию отключена, чтобы не удалять диалог
@@ -222,6 +260,36 @@ def autonomous_scheduler_247():
             log_error("AutonomousScheduler", "loop", f"Ошибка цикла планировщика: {sched_err}", exc=sched_err)
 
         time.sleep(30)
+
+def open_update_inbox(path):
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+    os.close(fd)
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE IF NOT EXISTS updates (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS cursor (offset INTEGER NOT NULL)")
+    return db
+
+
+def enqueue_updates(db, updates):
+    with db:
+        db.executemany(
+            "INSERT OR IGNORE INTO updates (id, payload) VALUES (?, ?)",
+            [(update["update_id"], json.dumps(update)) for update in updates],
+        )
+        db.execute("DELETE FROM cursor")
+        db.execute("INSERT INTO cursor (offset) VALUES (?)", (max(update["update_id"] for update in updates) + 1,))
+
+
+def drain_update_inbox(db, process_update):
+    while True:
+        row = db.execute("SELECT id, payload FROM updates ORDER BY id LIMIT 1").fetchone()
+        if row is None:
+            return
+        update_id, payload = row
+        process_update(json.loads(payload))
+        with db:
+            db.execute("DELETE FROM updates WHERE id = ?", (update_id,))
+
 
 def main_polling_loop():
     lock_fd = acquire_single_instance_lock()
@@ -254,16 +322,13 @@ def main_polling_loop():
     except Exception as e:
         print(f"[!] [ВЕКТОР] Ошибка обновления команд: {e}")
 
-    # Пул параллельных воркеров для мгновенной обработки кликов и сообщений
-    executor = ThreadPoolExecutor(max_workers=10, thread_name_prefix="VectorWorker")
-
     # Высокоскоростная сессия с Keep-Alive для Long Polling
     poll_session = requests.Session()
     adapter = HTTPAdapter(pool_connections=15, pool_maxsize=25, max_retries=Retry(total=2, backoff_factor=0.1))
     poll_session.mount("https://", adapter)
     poll_session.mount("http://", adapter)
 
-    print("[*] [ВЕКТОР] Бот запущен на Turbo Keep-Alive движке (Параллельные воркеры активны) 24/7...")
+    print("[*] [ВЕКТОР] Бот запущен на Keep-Alive с очередью обновлений 24/7...")
 
     def _worker_process_update(up):
         up_id = up.get("update_id", 0)
@@ -288,29 +353,41 @@ def main_polling_loop():
             except Exception:
                 pass  # Не даём аварийному уведомлению уронить воркер
 
-    while True:
-        try:
-            params = {"timeout": 20}
-            if offset:
-                params["offset"] = offset
+    inbox_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".telegram_updates.db")
+    with closing(open_update_inbox(inbox_path)) as inbox:
+        saved_cursor = inbox.execute("SELECT offset FROM cursor").fetchone()
+        if saved_cursor:
+            offset = saved_cursor[0]
+        while True:
+            try:
+                drain_update_inbox(inbox, _worker_process_update)
+                params = {"timeout": 20}
+                if offset:
+                    params["offset"] = offset
 
-            url = f"https://api.telegram.org/bot{token}/getUpdates"
-            resp = poll_session.get(url, params=params, timeout=25)
-            if resp.status_code == 200:
-                res = resp.json()
-                if res.get("ok") and res.get("result"):
-                    for update in res["result"]:
-                        update_id = update["update_id"]
-                        offset = update_id + 1
-                        executor.submit(_worker_process_update, update)
+                url = f"https://api.telegram.org/bot{token}/getUpdates"
+                resp = poll_session.get(url, params=params, timeout=35)
+                if resp.status_code == 200:
+                    res = resp.json()
+                    if res.get("ok") and res.get("result"):
+                        updates = res["result"]
+                        enqueue_updates(inbox, updates)
+                        offset = max(update["update_id"] for update in updates) + 1
+                else:
+                    try:
+                        err_json = resp.json()
+                    except Exception:
+                        err_json = {"description": resp.text[:200]}
+                    delay = handle_telegram_api_error(resp.status_code, err_json)
+                    time.sleep(delay)
 
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, socket.timeout, ConnectionResetError) as net_e:
-            time.sleep(0.1)
-        except Exception as e:
-            err_str = str(e).lower()
-            if "timed out" not in err_str and "temporary failure" not in err_str and "handshake" not in err_str:
-                log_error("VectorPolling", "main_polling_loop", f"Ошибка в цикле опроса: {e}", exc=e)
-            time.sleep(1)
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, socket.timeout, ConnectionResetError) as net_e:
+                time.sleep(0.1)
+            except Exception as e:
+                err_str = str(e).lower()
+                if "timed out" not in err_str and "temporary failure" not in err_str and "handshake" not in err_str:
+                    log_error("VectorPolling", "main_polling_loop", f"Ошибка в цикле опроса: {e}", exc=e)
+                time.sleep(1)
 
 if __name__ == "__main__":
     main_polling_loop()

@@ -622,7 +622,7 @@
     <div class="header">
       <div>
         <div class="brand-title">ВЕКТОР // ЕЖЕДНЕВНИК <span style="font-size:11px; color:var(--muted); font-weight:700;">v2.5.1-beta</span></div>
-        <div class="brand-sub" id="status-line">Загрузка расписания...</div>
+        <div class="brand-sub" id="status-line">Загрузка ежедневника...</div>
       </div>
       <button type="button" class="btn-primary" id="btn-open-add">+ ДОБАВИТЬ</button>
     </div>
@@ -690,6 +690,8 @@
         </div>
       </div>
 
+      <div class="chips-row" id="free-slot-chips"></div>
+
       <label class="field-label">Длительность <span id="dur-custom-badge" style="color:var(--text);"></span></label>
       <div class="chips-row" id="dur-chips">
         <button type="button" class="chip" data-dur="30">30 мин</button>
@@ -714,8 +716,9 @@
       <div class="alert-banner" id="modal-error" style="display:none; margin:10px 0 0;"></div>
 
       <div class="modal-actions">
-        <button type="button" class="btn-save" id="btn-save-entry">Сохранить в расписание</button>
+        <button type="button" class="btn-save" id="btn-save-entry">Сохранить в ежедневник</button>
         <button type="button" class="btn-save" id="btn-force-entry" style="display:none; background:#FFD600; color:#000000;">Сохранить всё равно (с накладкой)</button>
+        <button type="button" class="btn-ghost" id="btn-copy-week" style="display:none; width:100%; padding:11px;">+7 дней (копия на след. неделю)</button>
         <button type="button" class="btn-danger" id="btn-delete-entry" style="display:none;">Удалить запись</button>
       </div>
     </div>
@@ -738,6 +741,7 @@
       weekStart: '',
       kindFilter: 'all',
       activeTab: 'day',
+      showDoneDay: true,
       showDoneUpcoming: false,
       data: null,
       editingId: null,
@@ -755,6 +759,7 @@
     };
 
     const CACHE_STORAGE_KEY = 'vector_diary_cache_v1';
+    const PREFS_STORAGE_KEY = 'vector_diary_prefs_v1';
 
     function safeLocalStorage() {
       try {
@@ -762,6 +767,38 @@
       } catch (_) {
         return null;
       }
+    }
+
+    function loadPrefs() {
+      const store = safeLocalStorage();
+      if (!store) return;
+      try {
+        const raw = store.getItem(PREFS_STORAGE_KEY);
+        if (!raw) return;
+        const p = JSON.parse(raw);
+        if (!p || typeof p !== 'object') return;
+        if (['all', 'training', 'event'].includes(p.kindFilter)) state.kindFilter = p.kindFilter;
+        if (typeof p.showDoneDay === 'boolean') state.showDoneDay = p.showDoneDay;
+        if (typeof p.showDoneUpcoming === 'boolean') state.showDoneUpcoming = p.showDoneUpcoming;
+      } catch (_) {}
+    }
+
+    function savePrefs() {
+      const store = safeLocalStorage();
+      if (!store) return;
+      try {
+        store.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+          kindFilter: state.kindFilter,
+          showDoneDay: state.showDoneDay,
+          showDoneUpcoming: state.showDoneUpcoming,
+        }));
+      } catch (_) {}
+    }
+
+    function syncFilterPills() {
+      document.querySelectorAll('.pill[data-kind]').forEach(x => {
+        x.classList.toggle('active', x.getAttribute('data-kind') === state.kindFilter);
+      });
     }
 
     function getCacheParamsKey() {
@@ -943,16 +980,32 @@
       if (options.body && !headers['Content-Type']) {
         headers['Content-Type'] = 'application/json';
       }
+      const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 25000;
+      const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, timeoutMs) : null;
       try {
-        const resp = await fetch(url, Object.assign({}, options, { headers }));
+        const fetchOpts = Object.assign({}, options, { headers });
+        delete fetchOpts.timeoutMs;
+        if (ctrl && !fetchOpts.signal) fetchOpts.signal = ctrl.signal;
+        const resp = await fetch(url, fetchOpts);
         const data = await resp.json().catch(() => ({ ok: false, error: 'bad_response' }));
         return { status: resp.status, data };
-      } catch (_) {
-        return { status: 0, data: { ok: false, error: 'network_error', message: 'Нет связи с сервером' } };
+      } catch (err) {
+        const isTimeout = err && err.name === 'AbortError';
+        return {
+          status: 0,
+          data: {
+            ok: false,
+            error: isTimeout ? 'timeout' : 'network_error',
+            message: isTimeout ? 'Превышено время ожидания сервера' : 'Нет связи с сервером'
+          }
+        };
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
 
-    async function loadDiary() {
+    async function loadDiary(retryOnWake = true) {
       showError('');
       const reqSeq = ++state.loadSeq;
       const cacheKey = getCacheParamsKey();
@@ -965,8 +1018,6 @@
         const cached = readCachedDiary(cacheKey);
         if (cached) {
           state.today = cached.data.today;
-          if (!state.selectedDate) state.selectedDate = cached.data.day.date;
-          if (!state.weekStart) state.weekStart = cached.data.week.week_start;
           state.data = cached.data;
           setCacheReadOnly(true);
           document.getElementById('status-line').textContent =
@@ -976,8 +1027,15 @@
         }
       }
 
-      const { status, data } = await apiFetch(`/api/diary?${params.toString()}`);
+      let { status, data } = await apiFetch(`/api/diary?${params.toString()}`);
       if (reqSeq !== state.loadSeq) return;
+      if (retryOnWake && (status === 502 || status === 503 || status === 504 || data.error === 'timeout')) {
+        document.getElementById('status-line').textContent = 'Сервер просыпается, повтор...';
+        await new Promise(r => setTimeout(r, 1500));
+        if (reqSeq !== state.loadSeq) return;
+        ({ status, data } = await apiFetch(`/api/diary?${params.toString()}`));
+        if (reqSeq !== state.loadSeq) return;
+      }
       if (!data.ok || !data.day || !data.week) {
         if (status === 400 && data.error === 'invalid_date') {
           state.selectedDate = '';
@@ -990,23 +1048,23 @@
           renderWeekStrip();
           showError('Доступ разрешен только владельцу из Telegram Mini App (@vsr_guard_bot).');
           document.getElementById('status-line').textContent = 'Нет авторизации';
-        } else if (status === 0 || data.error === 'network_error') {
+        } else if (status === 0 || data.error === 'network_error' || data.error === 'timeout') {
           showError('Нет связи с сервером. Повторите попытку через пару секунд.');
           document.getElementById('status-line').textContent = state.isCachePreview ? 'Кэш (нет связи)' : 'Нет связи';
         } else {
-          showError(`Ошибка загрузки расписания (${data.error || status}).`);
+          showError(`Ошибка загрузки ежедневника (${data.error || status}).`);
           document.getElementById('status-line').textContent = state.isCachePreview ? 'Кэш (ошибка сервера)' : 'Ошибка загрузки';
         }
         if (!state.data) {
           const container = document.getElementById('view-container');
           container.innerHTML = `
             <div class="empty-box">
-              <div>Не удалось загрузить расписание.</div>
+              <div>Не удалось загрузить ежедневник.</div>
               <button type="button" class="btn-ghost" id="btn-retry-load" style="margin-top:12px;">Повторить загрузку</button>
             </div>
           `;
           const retryBtn = document.getElementById('btn-retry-load');
-          if (retryBtn) retryBtn.addEventListener('click', loadDiary);
+          if (retryBtn) retryBtn.addEventListener('click', () => loadDiary(false));
         }
         return;
       }
@@ -1033,9 +1091,10 @@
         strip.innerHTML = '';
         return;
       }
+      const activeSelDate = state.selectedDate || (state.data.day && state.data.day.date) || '';
       strip.innerHTML = state.data.week.days.map(d => {
         const isToday = d.date === state.today;
-        const isSel = d.date === state.selectedDate;
+        const isSel = d.date === activeSelDate;
         const cls = ['day-cell', isToday ? 'today' : '', isSel ? 'selected' : ''].filter(Boolean).join(' ');
         const trainDot = d.training_count > 0 ? '<span class="dot train"></span>' : '';
         const eventDot = d.event_count > 0 ? '<span class="dot event"></span>' : '';
@@ -1112,6 +1171,7 @@
           const allItems = [
             ...(state.data?.day?.entries || []),
             ...(state.data?.upcoming || []),
+            ...((state.data?.week?.days || []).flatMap(d => d.entries || [])),
           ];
           const found = allItems.find(x => x.id === id);
           if (found) openEditModal(found);
@@ -1128,15 +1188,17 @@
           <div class="stats-badges">
             <span class="badge train">Трен: ${c.training}</span>
             <span class="badge event">Дела: ${c.event}</span>
+            <button type="button" class="btn-ghost" id="btn-toggle-day-done" style="padding:4px 8px; font-size:11px;">${state.showDoneDay ? 'Скрыть готовые' : 'Показать готовые'}</button>
           </div>
         </div>
         <div class="timeline">
       `;
 
-      const entries = day.entries || [];
+      const allEntries = day.entries || [];
+      const entries = state.showDoneDay ? allEntries : allEntries.filter(i => i.status !== 'done');
       const windows = day.free_windows || [];
       if (!entries.length) {
-        html += `<div class="empty-box">На этот день записей пока нет.<br>Нажмите <b>+ ДОБАВИТЬ</b> или займите окно ниже.</div>`;
+        html += `<div class="empty-box">${allEntries.length && !state.showDoneDay ? 'Все записи на этот день выполнены.' : 'На этот день записей пока нет.<br>Нажмите <b>+ ДОБАВИТЬ</b> или займите окно ниже.'}</div>`;
         windows.forEach(w => {
           html += `
             <div class="free-gap" data-gap-start="${escHtml(w.start)}">
@@ -1172,6 +1234,14 @@
       html += `</div>`;
       container.innerHTML = html;
       bindEntryHandlers(container);
+      const dayDoneBtn = document.getElementById('btn-toggle-day-done');
+      if (dayDoneBtn) {
+        dayDoneBtn.addEventListener('click', () => {
+          state.showDoneDay = !state.showDoneDay;
+          savePrefs();
+          renderDayView(container);
+        });
+      }
 
       container.querySelectorAll('[data-gap-start]').forEach(gap => {
         gap.addEventListener('click', () => {
@@ -1255,6 +1325,7 @@
       bindEntryHandlers(container);
       document.getElementById('btn-toggle-done').addEventListener('click', () => {
         state.showDoneUpcoming = !state.showDoneUpcoming;
+        savePrefs();
         renderUpcomingView(container);
       });
     }
@@ -1357,6 +1428,62 @@
       }
     }
 
+    function renderFreeSlotChips() {
+      const box = document.getElementById('free-slot-chips');
+      if (!box) return;
+      const dateIso = document.getElementById('inp-date').value;
+      const durNeed = Number(state.formDuration) > 0 ? Number(state.formDuration) : 30;
+      let windows = [];
+      if (state.data && state.data.day && state.data.day.date === dateIso && Array.isArray(state.data.day.free_windows)) {
+        windows = state.data.day.free_windows;
+      } else {
+        let dayEntries = [];
+        if (state.data && state.data.week && Array.isArray(state.data.week.days)) {
+          const d = state.data.week.days.find(x => x.date === dateIso);
+          if (d && Array.isArray(d.entries)) dayEntries = d.entries;
+        }
+        if (!dayEntries.length && state.data && Array.isArray(state.data.upcoming)) {
+          dayEntries = state.data.upcoming.filter(x => x.date === dateIso);
+        }
+        const intervals = dayEntries
+          .filter(x => x.status !== 'done' && x.id !== state.editingId)
+          .map(x => {
+            const s = parseTimeMinutes(x.start_time);
+            const e = Math.min(23 * 60, s + (Number(x.duration_min) > 0 ? Number(x.duration_min) : 30));
+            return [Math.max(7 * 60, s), e];
+          })
+          .filter(([s, e]) => e > s)
+          .sort((a, b) => a[0] - b[0]);
+        let cur = 7 * 60;
+        for (const [s, e] of intervals) {
+          if (s - cur >= durNeed) {
+            const hh = String(Math.floor(cur / 60)).padStart(2, '0');
+            const mm = String(cur % 60).padStart(2, '0');
+            windows.push({ start: `${hh}:${mm}`, minutes: s - cur });
+          }
+          if (e > cur) cur = e;
+        }
+        if (23 * 60 - cur >= durNeed) {
+          const hh = String(Math.floor(cur / 60)).padStart(2, '0');
+          const mm = String(cur % 60).padStart(2, '0');
+          windows.push({ start: `${hh}:${mm}`, minutes: 23 * 60 - cur });
+        }
+      }
+      const fit = windows.filter(w => Number(w.minutes) >= durNeed).slice(0, 3);
+      if (!fit.length) {
+        box.innerHTML = '';
+        return;
+      }
+      box.innerHTML = fit.map(w => `<button type="button" class="chip" data-fslot="${escHtml(w.start)}">Свободно: ${escHtml(w.start)}</button>`).join('');
+      box.querySelectorAll('[data-fslot]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.getElementById('inp-time').value = btn.getAttribute('data-fslot');
+          haptic('light');
+          checkConflictsLive();
+        });
+      });
+    }
+
     function openCreateModal(prefill = {}) {
       state.editingId = null;
       state.formKind = prefill.kind || 'training';
@@ -1370,9 +1497,12 @@
       document.getElementById('inp-date').value = prefill.date || state.selectedDate || state.today || localTodayIso();
       document.getElementById('inp-time').value = prefill.start_time || '18:00';
       document.getElementById('inp-notes').value = '';
+      const copyBtn = document.getElementById('btn-copy-week');
+      if (copyBtn) copyBtn.style.display = 'none';
       document.getElementById('btn-delete-entry').style.display = 'none';
       syncFormKindButtons();
       syncDurationChips();
+      renderFreeSlotChips();
       document.getElementById('entry-modal').classList.add('open');
       checkConflictsLive();
     }
@@ -1390,9 +1520,12 @@
       document.getElementById('inp-date').value = item.date;
       document.getElementById('inp-time').value = item.start_time;
       document.getElementById('inp-notes').value = item.notes || '';
+      const copyBtn = document.getElementById('btn-copy-week');
+      if (copyBtn) copyBtn.style.display = 'block';
       document.getElementById('btn-delete-entry').style.display = 'block';
       syncFormKindButtons();
       syncDurationChips();
+      renderFreeSlotChips();
       document.getElementById('entry-modal').classList.add('open');
       checkConflictsLive();
     }
@@ -1494,7 +1627,8 @@
       p.addEventListener('click', () => {
         haptic('light');
         state.kindFilter = p.getAttribute('data-kind');
-        document.querySelectorAll('.pill[data-kind]').forEach(x => x.classList.toggle('active', x === p));
+        savePrefs();
+        syncFilterPills();
         loadDiary();
       });
     });
@@ -1556,6 +1690,7 @@
         const raw = ch.getAttribute('data-dur');
         state.formDuration = raw === '' ? null : Number(raw);
         syncDurationChips();
+        renderFreeSlotChips();
         checkConflictsLive();
       });
     });
@@ -1563,25 +1698,32 @@
     document.getElementById('qdate-today').addEventListener('click', () => {
       const baseToday = state.today || localTodayIso();
       document.getElementById('inp-date').value = baseToday;
+      renderFreeSlotChips();
       checkConflictsLive();
     });
     document.getElementById('qdate-tomorrow').addEventListener('click', () => {
       const baseToday = state.today || localTodayIso();
       document.getElementById('inp-date').value = addDaysIso(baseToday, 1);
+      renderFreeSlotChips();
       checkConflictsLive();
     });
     document.getElementById('qdate-after').addEventListener('click', () => {
       const baseToday = state.today || localTodayIso();
       document.getElementById('inp-date').value = addDaysIso(baseToday, 2);
+      renderFreeSlotChips();
       checkConflictsLive();
     });
     document.getElementById('qdate-plus1').addEventListener('click', () => {
       const curDate = document.getElementById('inp-date').value || state.selectedDate || state.today || localTodayIso();
       document.getElementById('inp-date').value = addDaysIso(curDate, 1);
+      renderFreeSlotChips();
       checkConflictsLive();
     });
 
-    document.getElementById('inp-date').addEventListener('change', checkConflictsLive);
+    document.getElementById('inp-date').addEventListener('change', () => {
+      renderFreeSlotChips();
+      checkConflictsLive();
+    });
     document.getElementById('inp-time').addEventListener('change', checkConflictsLive);
 
     document.getElementById('btn-shift-slot').addEventListener('click', () => {
@@ -1594,6 +1736,67 @@
 
     document.getElementById('btn-save-entry').addEventListener('click', () => submitEntry(false));
     document.getElementById('btn-force-entry').addEventListener('click', () => submitEntry(true));
+
+    const copyWeekBtn = document.getElementById('btn-copy-week');
+    if (copyWeekBtn) {
+      copyWeekBtn.addEventListener('click', async () => {
+        if (!state.editingId || state.submitting) return;
+        showModalError('');
+        const title = document.getElementById('inp-title').value.trim();
+        const curDate = document.getElementById('inp-date').value;
+        const start_time = document.getElementById('inp-time').value;
+        const notes = document.getElementById('inp-notes').value.trim();
+        if (!title || !curDate || !start_time) {
+          haptic('warn');
+          showModalError('Укажите название, дату и время записи.');
+          return;
+        }
+        const targetDate = addDaysIso(curDate, 7);
+        state.submitting = true;
+        copyWeekBtn.disabled = true;
+        let status = 0;
+        let data = null;
+        try {
+          ({ status, data } = await apiFetch('/api/diary', {
+            method: 'POST',
+            body: JSON.stringify({
+              kind: state.formKind,
+              title,
+              date: targetDate,
+              start_time,
+              duration_min: state.formDuration,
+              notes,
+              force: false
+            })
+          }));
+        } finally {
+          state.submitting = false;
+          copyWeekBtn.disabled = false;
+        }
+        if (status === 409 && data && data.error === 'time_conflict') {
+          haptic('warn');
+          state.editingId = null;
+          document.getElementById('modal-title').textContent = 'Копия (+7 дней)';
+          document.getElementById('inp-date').value = targetDate;
+          document.getElementById('btn-delete-entry').style.display = 'none';
+          copyWeekBtn.style.display = 'none';
+          renderFreeSlotChips();
+          state.conflictSeq++;
+          renderConflictBox(true, data.conflicts || [], data.suggested_time || null);
+          return;
+        }
+        if (!data || !data.ok) {
+          haptic('warn');
+          showModalError(`Не удалось скопировать: ${(data && (data.message || data.error)) || 'ошибка сервера'}`);
+          return;
+        }
+        haptic('success');
+        state.selectedDate = targetDate;
+        state.weekStart = '';
+        closeModal();
+        loadDiary();
+      });
+    }
 
     document.getElementById('btn-delete-entry').addEventListener('click', async () => {
       if (!state.editingId || state.submitting) return;
@@ -1660,6 +1863,8 @@
       } catch (_) {}
     })();
 
+    loadPrefs();
+    syncFilterPills();
     loadDiary();
   </script>
 </body>

@@ -14,7 +14,7 @@ import traceback
 import json
 from datetime import datetime
 
-LOGS_DIR = "/home/home/Документы/2/logs"
+LOGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 FLIGHT_LOG_PATH = os.path.join(LOGS_DIR, "vector_flight.log")
 ERROR_LOG_PATH = os.path.join(LOGS_DIR, "vector_errors.log")
 

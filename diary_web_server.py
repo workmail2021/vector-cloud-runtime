@@ -23,7 +23,7 @@ from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import diary_engine
-from json_store import JsonStoreError, locked
+from json_store import JsonStoreError, atomic_write_json, locked
 
 logger = logging.getLogger("diary_web_server")
 
@@ -88,6 +88,7 @@ def get_bot_token() -> str | None:
     if env_tok:
         return env_tok
     candidates = [
+        os.path.join(BASE_DIR, "vector_core_config.json"),
         os.path.join(BASE_DIR, "config.json"),
         os.path.join(BASE_DIR, "data_backup", "config.json"),
         os.path.expanduser("~/.config/antigravity-email/config.json"),
@@ -278,13 +279,29 @@ def _read_json_body(handler, max_size: int = MAX_PAYLOAD_SIZE) -> dict | None:
 
 
 def _persist_redis(redis_client, diary_path: str | None = None, store: dict | None = None):
-    if not redis_client:
-        return
+    if redis_client is None:
+        return True
+    target = diary_path or diary_engine.DIARY_FILE
+    pending = target + ".redis-pending"
+    atomic_write_json(pending, True)
     try:
-        payload = store if store is not None else diary_engine.load_store(diary_path)
-        redis_client.set("vector:diary", json.dumps(payload, ensure_ascii=False))
+        payload = store if store is not None else diary_engine.load_store(target)
+        if not redis_client.set("vector:diary", json.dumps(payload, ensure_ascii=False)):
+            return False
     except Exception as exc:
         logger.warning("Ошибка сохранения diary в Redis: %s", type(exc).__name__)
+        return False
+    os.unlink(pending)
+    return True
+
+
+def retry_diary_redis(redis_client, diary_path: str | None = None):
+    target = diary_path or diary_engine.DIARY_FILE
+    with locked(target):
+        if not os.path.exists(target + ".redis-pending"):
+            return True
+        return _persist_redis(redis_client, target)
+
 
 
 def restore_diary_from_redis(redis_client, diary_path: str | None = None) -> dict | None:
@@ -434,8 +451,8 @@ def handle_diary_post(
                 local = diary_engine.load_store(target)
                 merged = diary_engine.merge_stores(local, incoming)
                 saved = diary_engine.save_store(merged, target)
-                _persist_redis(redis_client, target, store=saved)
-            send_json(handler, {"ok": True, "entries_count": len(saved["entries"]), "store": saved})
+                redis_saved = _persist_redis(redis_client, target, store=saved)
+            send_json(handler, {"ok": True, "entries_count": len(saved["entries"]), "store": saved, **({} if redis_saved else {"warning": "redis_sync_pending"})})
         except JsonStoreError:
             send_json(handler, {"ok": False, "error": "storage_corrupted"}, 500)
         return True
@@ -487,8 +504,8 @@ def handle_diary_post(
                     force=_as_bool(body.get("force", False)),
                     path=target,
                 )
-                _persist_redis(redis_client, target)
-            send_json(handler, {"ok": True, "entry": entry}, 201)
+                redis_saved = _persist_redis(redis_client, target)
+            send_json(handler, {"ok": True, "entry": entry, **({} if redis_saved else {"warning": "redis_sync_pending"})}, 201)
         except diary_engine.DiaryConflictError as c_err:
             send_json(handler, {
                 "ok": False,
@@ -517,8 +534,8 @@ def handle_diary_post(
                 if not updated:
                     send_json(handler, {"ok": False, "error": "not_found"}, 404)
                     return True
-                _persist_redis(redis_client, target)
-            send_json(handler, {"ok": True, "entry": updated})
+                redis_saved = _persist_redis(redis_client, target)
+            send_json(handler, {"ok": True, "entry": updated, **({} if redis_saved else {"warning": "redis_sync_pending"})})
         except diary_engine.DiaryConflictError as c_err:
             send_json(handler, {
                 "ok": False,
@@ -543,11 +560,11 @@ def handle_diary_post(
                 if not deleted:
                     send_json(handler, {"ok": False, "error": "not_found"}, 404)
                     return True
-                _persist_redis(redis_client, target)
+                redis_saved = _persist_redis(redis_client, target)
         except JsonStoreError:
             send_json(handler, {"ok": False, "error": "storage_corrupted"}, 500)
             return True
-        send_json(handler, {"ok": True, "deleted": True, "id": eid})
+        send_json(handler, {"ok": True, "deleted": True, "id": eid, **({} if redis_saved else {"warning": "redis_sync_pending"})})
         return True
 
     return False
