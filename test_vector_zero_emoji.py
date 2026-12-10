@@ -104,18 +104,6 @@ class TestVectorZeroEmoji(unittest.TestCase):
         ems = contains_emoji(audit_msg)
         self.assertEqual(ems, [], f"Эмодзи в ответе 'журнал ошибок': {audit_msg}")
 
-    def test_05_background_engine_reminder_alerts(self):
-        """Проверка текстов и кнопок алармов напоминаний в background_engine.py"""
-        with open(os.path.join(BASE_DIR, "background_engine.py"), "r", encoding="utf-8") as f:
-            content = f.read()
-        
-        # Проверяем, что в блоках отправки алерта напоминаний нет эмодзи 🚨, ⏰, 📌, 📅, 💡, ⏱, ✅, 🗑
-        remind_block_match = re.search(r"alert_text = \((.*?)\)\n\s+btn_rows =", content, re.DOTALL)
-        if remind_block_match:
-            block = remind_block_match.group(1)
-            ems = contains_emoji(block)
-            self.assertEqual(ems, [], f"Эмодзи в alert_text напоминания: {ems}")
-
     def test_06_weekly_reports_and_monitors(self):
         """Проверка еженедельных отчетов и мониторов"""
         report_path = os.path.join(BASE_DIR, "weekly_bot_audit.py")
@@ -149,7 +137,6 @@ class TestVectorZeroEmoji(unittest.TestCase):
             "logger_engine.py",
             "notes_module.py",
             "pc_control_engine.py",
-            "reminders_module.py",
             "secretary_module.py",
             "security_guard_module.py",
             "security_watchdog.py",

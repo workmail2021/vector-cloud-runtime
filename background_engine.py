@@ -2,7 +2,6 @@
 """
 ИИ-ВЕКТОР: Единый Модуль Фоновых Процессов и Служб 5.0 (Background Engine 5.0).
 Обеспечивает непрерывную работу автономных фоновых воркеров 24/7:
-1. [НАПОМИНАНИЯ] Watchdog Напоминаний (Reminders Watchdog) — ежесекундный контроль алармов, заблаговременные сигналы, Telegram push и notify-send на ПК.
 2. [ДИСПЕТЧЕР] Watchdog Автономных Задач (Agent Tasks Dispatcher) — исполнение системных директив и задач из Telegram.
 3. [РЕЗЕРВ] Watchdog Резервного Копирования и Синхронизации (Backup & Markdown Sync) — авто-бэкап баз данных и синхронизация заметок.
 4. [ДИАГНОСТИКА] Watchdog Здоровья Системы и Самовосстановления (Health & Self-Healing Watchdog) — телеметрия SSD/ОЗУ, сетевой пинг, проверка служб systemd.
@@ -31,12 +30,6 @@ STATUS_FILE = os.path.join(PROJECT_ROOT, ".background_engine_status.json")
 BACKUP_DIR = os.path.join(PROJECT_ROOT, "data_backup")
 
 # Подключение модулей экосистемы
-try:
-    from reminders_module import acknowledge_reminder_delivery, check_and_get_triggered_reminders, load_reminders
-except ImportError:
-    check_and_get_triggered_reminders = None
-    load_reminders = None
-
 try:
     from notes_module import sync_all_markdown_files, load_notes
 except ImportError:
@@ -132,8 +125,6 @@ class BackgroundEngine:
         self._stats_lock = threading.RLock()
         self.stats = {
             "start_time": None,
-            "reminders_checked": 0,
-            "reminders_fired": 0,
             "backups_performed": 0,
             "markdown_synced": 0,
             "health_checks": 0,
@@ -178,71 +169,6 @@ class BackgroundEngine:
                     json.dump(self.stats, f, ensure_ascii=False, indent=2)
             except Exception:
                 pass
-
-    # ==========================================
-    # ВОРКЕР 1: НАПОМИНАНИЯ И АЛАРМЫ (10 сек)
-    # ==========================================
-    def worker_reminders(self):
-        log_info("Фоновый воркер Напоминаний 24/7 запущен.")
-        while self.is_running:
-            try:
-                if check_and_get_triggered_reminders:
-                    triggered = check_and_get_triggered_reminders(include_pending=True)
-                    self.stats["reminders_checked"] += 1
-                    if triggered:
-                        for r in triggered:
-                            task = html.escape(r.get("text", "Без названия"))
-                            dt = r.get("target_datetime", "")
-                            ev_dt = r.get("event_datetime", dt)
-                            adv = r.get("advance_desc", "")
-                            r_id = r.get("id")
-
-                            if adv:
-                                alert_text = (
-                                    f"<b>[ВНИМАНИЕ] ЗАБЛАГОВРЕМЕННОЕ НАПОМИНАНИЕ ({adv})</b>\n\n"
-                                    f"• <b>Событие:</b> <code>{task}</code>\n"
-                                    f"• <b>Начало:</b> <b>{ev_dt}</b> (<i>через {adv.replace('за ','')}</i>)\n\n"
-                                    f"<i>Пора выезжать / подготовиться. Выберите действие:</i>"
-                                )
-                                btn_rows = {
-                                    "inline_keyboard": [
-                                        [
-                                            {"text": "Напомнить в начале", "callback_data": f"remind_at_event_{r_id}"},
-                                            {"text": "Отложить на 15 мин", "callback_data": f"remind_snooze_15_{r_id}"}
-                                        ],
-                                        [
-                                            {"text": "[✓] Выполнено", "callback_data": f"remind_done_{r_id}"},
-                                            {"text": "Удалить", "callback_data": f"remind_del_{r_id}"}
-                                        ]
-                                    ]
-                                }
-                            else:
-                                alert_text = (
-                                    f"<b>[ВНИМАНИЕ] СРАБОТАЛО НАПОМИНАНИЕ</b>\n\n"
-                                    f"• <b>Задача:</b> <code>{task}</code>\n"
-                                    f"• <b>Время:</b> <b>{dt}</b> (<i>прямо сейчас</i>)\n\n"
-                                    f"<i>Что сделать с напоминанием?</i>"
-                                )
-                                btn_rows = {
-                                    "inline_keyboard": [
-                                        [
-                                            {"text": "Отложить на 15 мин", "callback_data": f"remind_snooze_15_{r_id}"},
-                                            {"text": "На 1 час", "callback_data": f"remind_snooze_60_{r_id}"}
-                                        ],
-                                        [
-                                            {"text": "[✓] Выполнено", "callback_data": f"remind_done_{r_id}"},
-                                            {"text": "Удалить", "callback_data": f"remind_del_{r_id}"}
-                                        ]
-                                    ]
-                                }
-                            if send_telegram_alert(alert_text, reply_markup=btn_rows):
-                                acknowledge_reminder_delivery(r)
-                                self.stats["reminders_fired"] += 1
-            except Exception as e:
-                self.stats["errors"] += 1
-                log_error(f"Ошибка в воркере напоминаний: {e}")
-            self.save_status()
-            time.sleep(10)
 
     # ==========================================
     # ВОРКЕР 2: БЭКАП И СИНХРОНИЗАЦИЯ (30 мин)
@@ -426,12 +352,11 @@ class BackgroundEngine:
         log_info("Фоновый Модуль Служб 5.0 запущен.")
 
         # Регистрация потоков воркеров (утренний и вечерний брифинги отключены по директиве владельца)
-        w_reminders = threading.Thread(target=self.worker_reminders, name="Worker-Reminders", daemon=True)
         w_backup = threading.Thread(target=self.worker_backup_and_sync, name="Worker-BackupSync", daemon=True)
         w_health = threading.Thread(target=self.worker_health_and_telemetry, name="Worker-Health", daemon=True)
         w_security = threading.Thread(target=self.worker_security, name="Worker-SecurityWatchdog", daemon=True)
 
-        self.threads = [w_reminders, w_backup, w_health, w_security]
+        self.threads = [w_backup, w_health, w_security]
         for t in self.threads:
             t.start()
 
@@ -454,15 +379,6 @@ class BackgroundEngine:
         """Выполняет однократный прогон всех задач фонового контура (для cron или ручного тестирования)."""
         print("[ЦИКЛ] [ВЕКТОР] Выполнение единичного цикла фоновых модулей...")
         
-        # 1. Напоминания
-        reminders_count = 0
-        if check_and_get_triggered_reminders:
-            triggered = check_and_get_triggered_reminders()
-            reminders_count = len(triggered)
-            for r in triggered:
-                task = r.get("text", "Без названия")
-                send_desktop_notification("[НАПОМИНАНИЕ] Вектор", task)
-                
         # 2. Markdown Синхронизация
         md_count = 0
         if sync_all_markdown_files:
@@ -473,7 +389,7 @@ class BackgroundEngine:
         if os.path.exists(backup_script):
             subprocess.run([sys.executable, backup_script], check=False, timeout=30)
 
-        print(f"[OK] Цикл завершен: сработало напоминаний: {reminders_count}, синхронизировано заметок: {md_count}, бэкап обновлен.")
+        print(f"[OK] Цикл завершен: синхронизировано заметок: {md_count}, бэкап обновлен.")
         return True
 
 def get_engine_status():
@@ -500,7 +416,7 @@ def get_engine_status():
 def generate_systemd_service():
     """Генерирует юнит-файл systemd для автозапуска фонового движка при старте ОС."""
     service_content = f"""[Unit]
-Description=Vector 24/7 Background Engine Daemon (Reminders, Backups, Health & Sync)
+Description=Vector 24/7 Background Engine Daemon (Backups, Health & Sync)
 After=network.target network-online.target
 Wants=network-online.target
 
@@ -556,8 +472,6 @@ def main():
         print(f"PID:                 {st.get('pid', 'N/A')}")
         print(f"Время старта:        {st.get('start_time', 'N/A')}")
         print(f"Последняя активность:{st.get('last_active', 'N/A')}")
-        print(f"Проверок напоминаний:{st.get('reminders_checked', 0)}")
-        print(f"Сработало алармов:   {st.get('reminders_fired', 0)}")
         print(f"Бэкапов выполнено:   {st.get('backups_performed', 0)}")
         print(f"Синхронизаций MD:    {st.get('markdown_synced', 0)}")
         print(f"Проверок здоровья:   {st.get('health_checks', 0)}")

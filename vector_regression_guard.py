@@ -70,11 +70,6 @@ class TestVectorRegressionGuard(unittest.TestCase):
         self.assertFalse(ymg.is_target_boxing_review("Занимаюсь бразильским джиу-джитсу BJJ на татами"))
         self.assertFalse(ymg.is_target_boxing_review("Просто пришел посмотреть тренажеры в зал"))
 
-    def test_06_reminders_watchdog_and_priority(self):
-        import reminders_module as rm
-        rems = rm.load_reminders()
-        self.assertIsInstance(rems, list)
-
     def test_07_passwords_vault_security(self):
         vault_path = os.path.expanduser("~/.config/antigravity-email/passwords_vault.json")
         if os.path.exists(vault_path):

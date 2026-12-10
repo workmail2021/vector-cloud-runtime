@@ -20,13 +20,11 @@ from json_store import read_json, atomic_write_json, locked, JsonStoreError
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 TASKS_JSON_PATH = os.path.join(PROJECT_ROOT, "tasks.json")
 NOTES_JSON_PATH = os.path.join(PROJECT_ROOT, "notes.json")
-REMINDERS_JSON_PATH = os.path.join(PROJECT_ROOT, "reminders.json")
 DIARY_JSON_PATH = os.path.join(PROJECT_ROOT, "diary.json")
 
 # Совместимость с тестовыми наборами и внешними скриптами
 TASKS_PATH = TASKS_JSON_PATH
 NOTES_PATH = NOTES_JSON_PATH
-REMINDERS_PATH = REMINDERS_JSON_PATH
 DIARY_PATH = DIARY_JSON_PATH
 
 def _resolve_diary_path():
@@ -436,7 +434,6 @@ def format_executive_summary_card(parsed):
             {"text": f"В Заметки #{parsed['category']}", "callback_data": "exec_save_note"}
         ],
         [
-            {"text": "Напоминание", "callback_data": "exec_save_remind"},
             {"text": "В Cloud storage", "callback_data": "exec_save_channel"}
         ]
     ]
@@ -804,7 +801,6 @@ def get_morning_briefing_card(user_name="Сергей"):
     """
     Формирует единый утренний дайджест руководителя (Morning Executive Briefing):
     • Погода (Волгоград)
-    • Почасовой график и напоминания на сегодня (reminders.json)
     • Оперативные задачи с дедлайнами и прогресс-баром (tasks.json)
     • Ночные события и службы: отзывы Яндекс.Карт ЦСЕ + Почта Mail.ru + статус системы
     """
@@ -856,27 +852,6 @@ def get_morning_briefing_card(user_name="Сергей"):
             else:
                 w_lines.append("• <b>Волгоград:</b> <b>+18°C</b> (комфортно)")
 
-    # 2. Почасовой график и напоминания на сегодня (reminders_module)
-    today_reminders_lines = []
-    try:
-        from reminders_module import load_reminders
-        all_reminders = load_reminders()
-        today_rem = []
-        for r in all_reminders:
-            if r.get("status") in ["pending", "active"]:
-                t_dt = str(r.get("event_datetime") or r.get("target_datetime") or "")
-                if t_dt.startswith(today_iso) or t_dt.startswith(today_str):
-                    today_rem.append((t_dt, r.get("raw_text", "")))
-        today_rem.sort(key=lambda x: x[0])
-        if today_rem:
-            for dt_str, txt in today_rem[:4]:
-                t_part = dt_str[11:16] if len(dt_str) >= 16 else dt_str
-                today_reminders_lines.append(f"• <b>{t_part}</b> — {html.escape(txt)}")
-        else:
-            today_reminders_lines.append("• <i>Запланированных напоминаний нет (свободный график)</i>")
-    except Exception:
-        today_reminders_lines.append("• <i>Напоминания в штатном режиме</i>")
-
     # 3. Задачи и прогресс
     tot_tasks = len(active_tasks)
     done_count = len(done_tasks)
@@ -926,8 +901,6 @@ def get_morning_briefing_card(user_name="Сергей"):
     lines.extend(w_lines)
     lines.append("")
 
-    lines.append("<b>ПОЧАСОВОЙ ГРАФИК И НАПОМИНАНИЯ (СЕГОДНЯ):</b>")
-    lines.extend(today_reminders_lines)
     lines.append("")
 
     diary_today_lines = _format_diary_briefing_lines(today_iso, limit=5)
@@ -953,7 +926,6 @@ def get_morning_briefing_card(user_name="Сергей"):
             [
                 {"text": "Ежедневник", "callback_data": "nav_diary"},
                 {"text": "Задачи", "callback_data": "nav_tasks"},
-                {"text": "Напоминания", "callback_data": "nav_remind"}
             ],
             [
                 {"text": "Почта", "callback_data": "nav_mail"},
@@ -1067,7 +1039,6 @@ def create_full_system_backup_zip():
     files_to_pack = [
         ("tasks.json", "/home/home/Документы/2/tasks.json"),
         ("notes.json", "/home/home/Документы/2/notes.json"),
-        ("reminders.json", "/home/home/Документы/2/reminders.json"),
         ("diary.json", "/home/home/Документы/2/diary.json"),
         ("athletes_db.json", os.path.expanduser("~/projects/boxing-sc-lab/data/athletes_db.json"))
     ]
