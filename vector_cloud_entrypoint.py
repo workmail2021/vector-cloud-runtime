@@ -24,6 +24,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 
 import diary_web_server
+import workspace_bridge
 
 PORT = int(os.environ.get("PORT", 8088))
 SYNC_SECRET = os.environ.get("VECTOR_SYNC_SECRET", "vec_sec_99a8b7c6d5e4f3a2b1029384756")
@@ -208,6 +209,11 @@ class VectorCloudHandler(SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/api/workspace" and not self._check_rate_limit(is_sync=False):
+            return
+        if workspace_bridge.handle_post(self, parsed, SYNC_SECRET):
+            return
 
         if diary_web_server.handle_diary_post(
             self,

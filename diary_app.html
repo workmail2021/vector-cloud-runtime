@@ -615,10 +615,45 @@
       font-weight: 800;
       cursor: pointer;
     }
+
+    .workspace-nav { display:flex; gap:8px; max-width:860px; padding:12px 12px 0; margin:auto; }
+    .workspace-nav button { flex:1; min-height:44px; }
+    .workspace-panel { max-width:860px; padding:16px; margin:auto; }
+    .workspace-items { display:grid; gap:8px; padding:0; list-style:none; }
+    .workspace-items button { width:100%; min-height:44px; text-align:left; overflow-wrap:anywhere; }
+    .workspace-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+    #workspace-text { display:block; width:100%; min-height:160px; resize:vertical; }
+    [hidden] { display:none !important; }
   </style>
 </head>
 <body>
-  <div class="app">
+
+  <nav class="workspace-nav" aria-label="Разделы Вектора">
+    <button type="button" class="pill active" data-workspace="diary" aria-pressed="true">Ежедневник</button>
+    <button type="button" class="pill" data-workspace="tasks" aria-pressed="false">Задачи</button>
+    <button type="button" class="pill" data-workspace="notes" aria-pressed="false">Заметки</button>
+  </nav>
+  <section id="workspace-panel" class="workspace-panel" hidden>
+    <h1 id="workspace-title"></h1>
+    <p id="workspace-status" role="status"></p>
+    <button type="button" class="btn-ghost" id="workspace-retry-list" hidden>Обновить список</button>
+    <ul class="workspace-items" id="workspace-items"></ul>
+    <div class="workspace-actions" id="workspace-pagination" hidden>
+      <button type="button" class="btn-ghost" id="workspace-previous">Назад</button>
+      <button type="button" class="btn-ghost" id="workspace-next">Дальше</button>
+    </div>
+    <form id="workspace-editor" hidden>
+      <label for="workspace-text">Текст</label>
+      <textarea id="workspace-text" required maxlength="16000"></textarea>
+      <label id="workspace-task-state"><input type="checkbox" id="workspace-done"> Выполнена</label>
+      <div class="workspace-actions">
+        <button type="submit" class="btn-primary">Сохранить</button>
+        <button type="button" class="btn-ghost" id="workspace-delete">Удалить</button>
+        <button type="button" class="btn-ghost" id="workspace-back">К списку</button>
+      </div>
+    </form>
+  </section>
+  <div class="app" id="diary-panel">
     <div class="header">
       <div>
         <div class="brand-title">ВЕКТОР // ЕЖЕДНЕВНИК <span style="font-size:11px; color:var(--muted); font-weight:700;">v2.5.1-beta</span></div>
@@ -1866,6 +1901,167 @@
     loadPrefs();
     syncFilterPills();
     loadDiary();
+
+    function bindWorkspace() {
+      const byId = (id) => document.getElementById(id);
+      const navigation = [...document.querySelectorAll('[data-workspace]')];
+      if (!navigation.length) return;
+      const panel = byId('workspace-panel');
+      const diary = byId('diary-panel');
+      const status = byId('workspace-status');
+      const items = byId('workspace-items');
+      const editor = byId('workspace-editor');
+      const textInput = byId('workspace-text');
+      const doneInput = byId('workspace-done');
+      const pagination = byId('workspace-pagination');
+      const retryList = byId('workspace-retry-list');
+      let resource = 'diary';
+      let page = 0;
+      let current = null;
+      let lastRequest = null;
+      let generation = 0;
+      let busy = false;
+
+      const request = (action, data = {}) => apiFetch('/api/workspace', {
+        method: 'POST', body: JSON.stringify({resource, action, ...data})
+      });
+      const dirty = () => current && (textInput.value !== current.text ||
+        (resource === 'tasks' && doneInput.checked !== current.done));
+      const allowLeave = () => !dirty() || window.confirm('Закрыть запись без сохранения правок?');
+      function message(response, fallback) {
+        if (response.status === 409 || response.status === 404) {
+          status.textContent = 'Запись изменилась или удалена в боте. Скопируй введённый текст и открой запись заново.';
+        } else if (response.status === 401 || response.status === 403) {
+          status.textContent = 'Открой Mini App из Telegram под аккаунтом владельца.';
+        } else if (response.status === 503 || response.status === 0) {
+          status.textContent = 'Нет ответа от Вектора. Повтори попытку, когда связь восстановится.';
+        } else {
+          status.textContent = fallback;
+        }
+      }
+
+      async function list() {
+        const version = ++generation;
+        current = null;
+        lastRequest = null;
+        editor.hidden = true;
+        retryList.hidden = true;
+        pagination.hidden = true;
+        items.replaceChildren();
+        status.textContent = 'Загрузка…';
+        const response = await request('list', {page});
+        if (version !== generation) return;
+        if (!response.data.ok) {
+          message(response, 'Не удалось прочитать список.');
+          retryList.hidden = false;
+          return;
+        }
+        status.textContent = response.data.items.length ? '' : 'Список пуст.';
+        for (const item of response.data.items) {
+          const row = document.createElement('li');
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'btn-ghost';
+          button.textContent = [item.done ? 'Выполнена' : '', item.category, item.text].filter(Boolean).join(' · ');
+          button.addEventListener('click', () => open(item.id));
+          row.append(button);
+          items.append(row);
+        }
+        byId('workspace-previous').disabled = page === 0;
+        byId('workspace-next').disabled = !response.data.more;
+        pagination.hidden = page === 0 && !response.data.more;
+      }
+
+      async function open(id) {
+        const version = ++generation;
+        status.textContent = 'Загрузка записи…';
+        const response = await request('get', {id});
+        if (version !== generation) return;
+        if (!response.data.ok) {
+          message(response, 'Не удалось открыть запись.');
+          retryList.hidden = false;
+          return;
+        }
+        current = response.data.item;
+        items.replaceChildren();
+        pagination.hidden = true;
+        retryList.hidden = true;
+        editor.hidden = false;
+        textInput.value = current.text || '';
+        doneInput.checked = !!current.done;
+        byId('workspace-task-state').hidden = resource !== 'tasks';
+        status.textContent = '';
+        textInput.focus();
+      }
+
+      async function mutate(action) {
+        if (!current || busy) return;
+        if (action === 'delete' && !window.confirm('Удалить эту запись из Mini App и бота?')) return;
+        const data = {id: current.id, revision: current.revision};
+        if (action === 'save') {
+          data.text = textInput.value;
+          if (resource === 'tasks') data.done = doneInput.checked;
+        }
+        const fingerprint = JSON.stringify({action, ...data});
+        if (lastRequest?.fingerprint !== fingerprint) {
+          lastRequest = {fingerprint, id: crypto.randomUUID()};
+        }
+        busy = true;
+        for (const input of editor.elements) input.disabled = true;
+        status.textContent = action === 'save' ? 'Сохранение…' : 'Удаление…';
+        const response = await request(action, {...data, request_id: lastRequest.id});
+        for (const input of editor.elements) input.disabled = false;
+        busy = false;
+        if (!response.data.ok) {
+          message(response, 'Изменение не подтверждено. Проверь текст и повтори попытку.');
+          return;
+        }
+        lastRequest = null;
+        if (action === 'delete') {
+          await list();
+          if (!items.childElementCount && page > 0) {
+            page--;
+            await list();
+          }
+        } else {
+          current = response.data.item;
+          textInput.value = current.text;
+          status.textContent = 'Сохранено.';
+        }
+      }
+
+      for (const button of navigation) {
+        button.addEventListener('click', () => {
+          const destination = button.dataset.workspace;
+          if (destination === resource || busy || !allowLeave()) return;
+          generation++;
+          resource = destination;
+          current = null;
+          page = 0;
+          diary.hidden = resource !== 'diary';
+          panel.hidden = resource === 'diary';
+          for (const entry of navigation) {
+            const active = entry === button;
+            entry.classList.toggle('active', active);
+            entry.setAttribute('aria-pressed', String(active));
+          }
+          if (resource !== 'diary') {
+            byId('workspace-title').textContent = button.textContent;
+            list();
+          }
+        });
+      }
+      retryList.addEventListener('click', list);
+      byId('workspace-previous').addEventListener('click', () => { page--; list(); });
+      byId('workspace-next').addEventListener('click', () => { page++; list(); });
+      byId('workspace-back').addEventListener('click', () => { if (!busy && allowLeave()) list(); });
+      byId('workspace-delete').addEventListener('click', () => mutate('delete'));
+      editor.addEventListener('submit', (event) => {
+        event.preventDefault();
+        mutate('save');
+      });
+    }
+    bindWorkspace();
   </script>
 </body>
 </html>
