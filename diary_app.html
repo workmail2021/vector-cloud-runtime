@@ -635,6 +635,7 @@
   </nav>
   <section id="workspace-panel" class="workspace-panel" hidden>
     <h1 id="workspace-title"></h1>
+    <button type="button" class="btn-primary" id="workspace-add">+ Добавить</button>
     <p id="workspace-status" role="status"></p>
     <button type="button" class="btn-ghost" id="workspace-retry-list" hidden>Обновить список</button>
     <ul class="workspace-items" id="workspace-items"></ul>
@@ -645,6 +646,13 @@
     <form id="workspace-editor" hidden>
       <label for="workspace-text">Текст</label>
       <textarea id="workspace-text" required maxlength="16000"></textarea>
+      <label id="workspace-category-row" hidden>Категория
+        <select id="workspace-category">
+          <option value="Общее">Общее</option>
+          <option value="Работа">Работа</option>
+          <option value="Спорт">Спорт</option>
+        </select>
+      </label>
       <label id="workspace-task-state"><input type="checkbox" id="workspace-done"> Выполнена</label>
       <div class="workspace-actions">
         <button type="submit" class="btn-primary">Сохранить</button>
@@ -1914,6 +1922,11 @@
       const textInput = byId('workspace-text');
       const doneInput = byId('workspace-done');
       const pagination = byId('workspace-pagination');
+      const addButton = byId('workspace-add');
+      const deleteButton = byId('workspace-delete');
+      const categoryInput = byId('workspace-category');
+      const categoryRow = byId('workspace-category-row');
+      const taskState = byId('workspace-task-state');
       const retryList = byId('workspace-retry-list');
       let resource = 'diary';
       let page = 0;
@@ -1926,7 +1939,7 @@
         method: 'POST', body: JSON.stringify({resource, action, ...data})
       });
       const dirty = () => current && (textInput.value !== current.text ||
-        (resource === 'tasks' && doneInput.checked !== current.done));
+        (current.id && resource === 'tasks' && doneInput.checked !== current.done));
       const allowLeave = () => !dirty() || window.confirm('Закрыть запись без сохранения правок?');
       function message(response, fallback) {
         if (response.status === 409 || response.status === 404) {
@@ -1945,6 +1958,7 @@
         current = null;
         lastRequest = null;
         editor.hidden = true;
+        addButton.hidden = false;
         retryList.hidden = true;
         pagination.hidden = true;
         items.replaceChildren();
@@ -1982,14 +1996,24 @@
           retryList.hidden = false;
           return;
         }
-        current = response.data.item;
+        showEditor(response.data.item);
+      }
+
+      function showEditor(item = {text: ''}) {
+        current = item;
+        lastRequest = null;
         items.replaceChildren();
         pagination.hidden = true;
         retryList.hidden = true;
         editor.hidden = false;
-        textInput.value = current.text || '';
-        doneInput.checked = !!current.done;
-        byId('workspace-task-state').hidden = resource !== 'tasks';
+        addButton.hidden = true;
+        textInput.value = item.text || '';
+        textInput.placeholder = resource === 'tasks' ? 'Что нужно сделать?' : 'Что нужно записать?';
+        doneInput.checked = !!item.done;
+        categoryInput.value = item.category || 'Общее';
+        categoryRow.hidden = !!item.id;
+        deleteButton.hidden = !item.id;
+        taskState.hidden = !item.id || resource !== 'tasks';
         status.textContent = '';
         textInput.focus();
       }
@@ -1997,10 +2021,12 @@
       async function mutate(action) {
         if (!current || busy) return;
         if (action === 'delete' && !window.confirm('Удалить эту запись из Mini App и бота?')) return;
-        const data = {id: current.id, revision: current.revision};
-        if (action === 'save') {
+        const data = action === 'create'
+          ? {category: categoryInput.value}
+          : {id: current.id, revision: current.revision};
+        if (action === 'save' || action === 'create') {
           data.text = textInput.value;
-          if (resource === 'tasks') data.done = doneInput.checked;
+          if (action === 'save' && resource === 'tasks') data.done = doneInput.checked;
         }
         const fingerprint = JSON.stringify({action, ...data});
         if (lastRequest?.fingerprint !== fingerprint) {
@@ -2008,7 +2034,7 @@
         }
         busy = true;
         for (const input of editor.elements) input.disabled = true;
-        status.textContent = action === 'save' ? 'Сохранение…' : 'Удаление…';
+        status.textContent = action === 'delete' ? 'Удаление…' : 'Сохранение…';
         const response = await request(action, {...data, request_id: lastRequest.id});
         for (const input of editor.elements) input.disabled = false;
         busy = false;
@@ -2024,8 +2050,7 @@
             await list();
           }
         } else {
-          current = response.data.item;
-          textInput.value = current.text;
+          showEditor(response.data.item);
           status.textContent = 'Сохранено.';
         }
       }
@@ -2047,10 +2072,12 @@
           }
           if (resource !== 'diary') {
             byId('workspace-title').textContent = button.textContent;
+            addButton.textContent = resource === 'tasks' ? '+ Задача' : '+ Заметка';
             list();
           }
         });
       }
+      addButton.addEventListener('click', () => { generation++; showEditor(); });
       retryList.addEventListener('click', list);
       byId('workspace-previous').addEventListener('click', () => { page--; list(); });
       byId('workspace-next').addEventListener('click', () => { page++; list(); });
@@ -2058,7 +2085,7 @@
       byId('workspace-delete').addEventListener('click', () => mutate('delete'));
       editor.addEventListener('submit', (event) => {
         event.preventDefault();
-        mutate('save');
+        mutate(current?.id ? 'save' : 'create');
       });
     }
     bindWorkspace();
