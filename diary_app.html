@@ -619,6 +619,8 @@
     .workspace-nav { display:flex; gap:8px; max-width:860px; padding:12px 12px 0; margin:auto; }
     .workspace-nav button { flex:1; min-height:44px; }
     .workspace-panel { max-width:860px; padding:16px 16px calc(24px + env(safe-area-inset-bottom, 0px)); margin:auto; }
+    .workspace-filters { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
+    .workspace-filters button { min-height:44px; }
     .workspace-items { display:grid; gap:8px; padding:0; list-style:none; }
     .workspace-items button { width:100%; min-height:44px; text-align:left; overflow-wrap:anywhere; }
     .workspace-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
@@ -637,6 +639,12 @@
   <section id="workspace-panel" class="workspace-panel" hidden>
     <h1 id="workspace-title"></h1>
     <button type="button" class="btn-primary" id="workspace-add">+ Добавить</button>
+    <div id="workspace-note-filters" class="workspace-filters" role="group" aria-label="Темы заметок" hidden>
+      <button type="button" class="pill active" data-note-category="" aria-pressed="true">Все</button>
+      <button type="button" class="pill" data-note-category="Работа" aria-pressed="false">Работа</button>
+      <button type="button" class="pill" data-note-category="Спорт" aria-pressed="false">Спорт</button>
+      <button type="button" class="pill" data-note-category="Общее" aria-pressed="false">Общее</button>
+    </div>
     <p id="workspace-status" role="status"></p>
     <button type="button" class="btn-ghost" id="workspace-retry-list" hidden>Обновить список</button>
     <ul class="workspace-items" id="workspace-items"></ul>
@@ -1929,6 +1937,9 @@
       const categoryRow = byId('workspace-category-row');
       const taskState = byId('workspace-task-state');
       const retryList = byId('workspace-retry-list');
+      const filters = byId('workspace-note-filters');
+      const filterButtons = [...filters.querySelectorAll('button')];
+      let noteCategory = '';
       let resource = 'diary';
       let page = 0;
       let current = null;
@@ -1960,18 +1971,21 @@
         lastRequest = null;
         editor.hidden = true;
         addButton.hidden = false;
+        filters.hidden = resource !== 'notes';
         retryList.hidden = true;
         pagination.hidden = true;
         items.replaceChildren();
         status.textContent = 'Загрузка…';
-        const response = await request('list', {page});
+        const params = resource === 'notes' && noteCategory ? {page, category: noteCategory} : {page};
+        const response = await request('list', params);
         if (version !== generation) return;
         if (!response.data.ok) {
           message(response, 'Не удалось прочитать список.');
           retryList.hidden = false;
           return;
         }
-        status.textContent = response.data.items.length ? '' : 'Список пуст.';
+        status.textContent = response.data.items.length ? '' : (resource === 'notes' && noteCategory
+          ? 'В этой теме пока нет заметок.' : 'Список пуст.');
         for (const item of response.data.items) {
           const row = document.createElement('li');
           const button = document.createElement('button');
@@ -2008,10 +2022,11 @@
         retryList.hidden = true;
         editor.hidden = false;
         addButton.hidden = true;
+        filters.hidden = true;
         textInput.value = item.text || '';
         textInput.placeholder = resource === 'tasks' ? 'Что нужно сделать?' : 'Что нужно записать?';
         doneInput.checked = !!item.done;
-        categoryInput.value = item.category || 'Общее';
+        categoryInput.value = item.category || (resource === 'notes' && noteCategory) || 'Общее';
         categoryRow.hidden = !!item.id;
         deleteButton.hidden = !item.id;
         taskState.hidden = !item.id || resource !== 'tasks';
@@ -2076,6 +2091,20 @@
             addButton.textContent = resource === 'tasks' ? '+ Задача' : '+ Заметка';
             list();
           }
+        });
+      }
+      for (const button of filterButtons) {
+        button.addEventListener('click', () => {
+          const category = button.dataset.noteCategory;
+          if (category === noteCategory) return;
+          noteCategory = category;
+          page = 0;
+          for (const entry of filterButtons) {
+            const active = entry === button;
+            entry.classList.toggle('active', active);
+            entry.setAttribute('aria-pressed', String(active));
+          }
+          list();
         });
       }
       addButton.addEventListener('click', () => { generation++; showEditor(); });
