@@ -618,10 +618,11 @@
 
     .workspace-nav { display:flex; gap:8px; max-width:860px; padding:12px 12px 0; margin:auto; }
     .workspace-nav button { flex:1; min-height:44px; }
-    .workspace-panel { max-width:860px; padding:16px; margin:auto; }
+    .workspace-panel { max-width:860px; padding:16px 16px calc(24px + env(safe-area-inset-bottom, 0px)); margin:auto; }
     .workspace-items { display:grid; gap:8px; padding:0; list-style:none; }
     .workspace-items button { width:100%; min-height:44px; text-align:left; overflow-wrap:anywhere; }
     .workspace-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+    #workspace-pagination button { flex:1; min-height:44px; }
     #workspace-text { display:block; width:100%; min-height:160px; resize:vertical; }
     [hidden] { display:none !important; }
   </style>
@@ -688,13 +689,13 @@
     </div>
 
     <div id="view-container"></div>
-  </div>
 
-  <div class="bottom-nav">
-    <div class="bottom-nav-inner">
-      <button type="button" class="nav-btn active" data-tab="day">День</button>
-      <button type="button" class="nav-btn" data-tab="week">Неделя</button>
-      <button type="button" class="nav-btn" data-tab="upcoming">Все дела</button>
+    <div class="bottom-nav">
+      <div class="bottom-nav-inner">
+        <button type="button" class="nav-btn active" data-tab="day">День</button>
+        <button type="button" class="nav-btn" data-tab="week">Неделя</button>
+        <button type="button" class="nav-btn" data-tab="upcoming">Все дела</button>
+      </div>
     </div>
   </div>
 
@@ -2079,8 +2080,13 @@
       }
       addButton.addEventListener('click', () => { generation++; showEditor(); });
       retryList.addEventListener('click', list);
-      byId('workspace-previous').addEventListener('click', () => { page--; list(); });
-      byId('workspace-next').addEventListener('click', () => { page++; list(); });
+      function changePage(delta) {
+        page += delta;
+        window.scrollTo(0, 0);
+        list();
+      }
+      byId('workspace-previous').addEventListener('click', () => changePage(-1));
+      byId('workspace-next').addEventListener('click', () => changePage(1));
       byId('workspace-back').addEventListener('click', () => { if (!busy && allowLeave()) list(); });
       byId('workspace-delete').addEventListener('click', () => mutate('delete'));
       editor.addEventListener('submit', (event) => {
