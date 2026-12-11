@@ -1266,7 +1266,7 @@ def get_antigravity_limits_markup():
 def get_main_dashboard_markup():
     return {
         "inline_keyboard": [
-            [{"text": "Открыть Вектор", "web_app": {"url": get_diary_mini_app_url()}}],
+            [{"text": "Ежедневник", "web_app": {"url": get_diary_mini_app_url()}}],
             [{"text": "ИИ-Секретарь", "callback_data": "nav_secretary"}, {"text": "Пароли", "callback_data": "nav_pass"}],
             [{"text": "Почта", "callback_data": "nav_mail"}],
             [{"text": "Поиск", "callback_data": "nav_search"}, {"text": "Утренний Фокус", "callback_data": "nav_briefing"}]
@@ -1484,7 +1484,7 @@ def get_mail_markup():
 def get_main_dashboard_text():
     return (
         f"<b>ВЕКТОР • МЕНЮ</b> <code>{VECTOR_RELEASE}</code>\n\n"
-        "• <b>Открыть Вектор</b> — ежедневник, задачи и заметки в Mini App\n"
+        "• <b>Ежедневник</b> — календарь, задачи и заметки в Mini App\n"
         "• <b>ИИ-Секретарь</b> — голосовой ввод и быстрые ответы\n"
         "• <b>Пароли</b> — защищенный сейф логинов и ключей\n"
         "• <b>Почта</b> — входящие письма и уведомления\n\n"
@@ -3129,7 +3129,7 @@ def setup_bot_commands():
         {
             "menu_button": {
                 "type": "web_app",
-                "text": "Открыть Вектор",
+                "text": "Ежедневник",
                 "web_app": {"url": get_diary_mini_app_url()},
             }
         },
