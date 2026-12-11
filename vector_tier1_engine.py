@@ -45,27 +45,19 @@ KNOWN_LOCATIONS = [
 ]
 
 def load_tasks():
-    if os.path.exists(TASKS_JSON_PATH):
-        try:
-            return read_json(TASKS_JSON_PATH, list)
-        except Exception:
-            pass
-    default_tasks = [
-        {"id": 1, "text": "Организовать документы в личном облаке", "category": "Общее", "priority": "high", "status": "pending", "created_at": "2026-08-27"},
-        {"id": 2, "text": "Проверить входящую почту Mail.ru", "category": "Работа", "priority": "high", "status": "pending", "created_at": "2026-08-27"},
-        {"id": 3, "text": "Утренний замер готовности (ЧСС, rMSSD, Штанге) в Mini App", "category": "Спорт", "priority": "high", "status": "done", "created_at": "2026-08-27"},
-        {"id": 4, "text": "Запустить аудит безопасности и проверить сессии", "category": "Общее", "priority": "medium", "status": "pending", "created_at": "2026-08-27"},
-        {"id": 5, "text": "Контроль вечерней фазы фармакокоррекции (Ашваганда + Магний)", "category": "Спорт", "priority": "medium", "status": "pending", "created_at": "2026-08-27"}
-    ]
-    save_tasks(default_tasks)
-    return default_tasks
+    records = read_json(TASKS_JSON_PATH, list)
+    if not isinstance(records, list) or any(
+        not isinstance(record, dict) or type(record.get("id")) is not int
+        for record in records
+    ):
+        raise JsonStoreError("Некорректный формат tasks.json")
+    return records
+
 
 def save_tasks(tasks):
-    try:
-        with locked(TASKS_JSON_PATH):
-            atomic_write_json(TASKS_JSON_PATH, tasks)
-    except Exception as e:
-        print(f"Error saving tasks.json: {e}")
+    with locked(TASKS_JSON_PATH):
+        atomic_write_json(TASKS_JSON_PATH, tasks)
+
 
 def add_task(text, category="Общее", priority="medium", deadline=None):
     with locked(TASKS_JSON_PATH):

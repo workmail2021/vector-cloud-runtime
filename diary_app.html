@@ -621,6 +621,9 @@
     .workspace-panel { max-width:860px; padding:16px 16px calc(24px + env(safe-area-inset-bottom, 0px)); margin:auto; }
     .workspace-filters { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
     .workspace-filters button { min-height:44px; }
+    .workspace-search { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
+    .workspace-search input { flex:1 1 11rem; min-width:0; min-height:44px; padding:8px 12px; border:1px solid var(--border); border-radius:12px; background:var(--elevated); color:var(--text); font-size:16px; }
+    .workspace-search button { min-height:44px; }
     .workspace-items { display:grid; gap:8px; padding:0; list-style:none; }
     .workspace-items button { width:100%; min-height:44px; text-align:left; overflow-wrap:anywhere; }
     .workspace-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
@@ -645,6 +648,11 @@
       <button type="button" class="pill" data-note-category="Спорт" aria-pressed="false">Спорт</button>
       <button type="button" class="pill" data-note-category="Общее" aria-pressed="false">Общее</button>
     </div>
+    <form id="workspace-note-search" class="workspace-search" role="search" hidden>
+      <input id="workspace-search-query" type="search" maxlength="120" placeholder="Поиск по тексту заметок" aria-label="Поиск по тексту заметок">
+      <button type="submit" class="btn-ghost">Найти</button>
+      <button type="button" class="btn-ghost" id="workspace-search-clear" hidden>Сбросить</button>
+    </form>
     <p id="workspace-status" role="status"></p>
     <button type="button" class="btn-ghost" id="workspace-retry-list" hidden>Обновить список</button>
     <ul class="workspace-items" id="workspace-items"></ul>
@@ -1939,6 +1947,10 @@
       const retryList = byId('workspace-retry-list');
       const filters = byId('workspace-note-filters');
       const filterButtons = [...filters.querySelectorAll('button')];
+      const noteSearch = byId('workspace-note-search');
+      const searchQuery = byId('workspace-search-query');
+      const clearSearch = byId('workspace-search-clear');
+      let noteQuery = '';
       let noteCategory = '';
       let resource = 'diary';
       let page = 0;
@@ -1972,11 +1984,13 @@
         editor.hidden = true;
         addButton.hidden = false;
         filters.hidden = resource !== 'notes';
+        noteSearch.hidden = resource !== 'notes';
+        clearSearch.hidden = !noteQuery;
         retryList.hidden = true;
         pagination.hidden = true;
         items.replaceChildren();
         status.textContent = 'Загрузка…';
-        const params = resource === 'notes' && noteCategory ? {page, category: noteCategory} : {page};
+        const params = resource === 'notes' ? {page, category: noteCategory, query: noteQuery} : {page};
         const response = await request('list', params);
         if (version !== generation) return;
         if (!response.data.ok) {
@@ -1984,15 +1998,16 @@
           retryList.hidden = false;
           return;
         }
-        status.textContent = response.data.items.length ? '' : (resource === 'notes' && noteCategory
-          ? 'В этой теме пока нет заметок.' : 'Список пуст.');
+        status.textContent = response.data.items.length ? '' : (resource === 'notes' && noteQuery
+          ? 'По этому запросу ничего не найдено.' : resource === 'notes' && noteCategory
+            ? 'В этой теме пока нет заметок.' : 'Список пуст.');
         for (const item of response.data.items) {
           const row = document.createElement('li');
           const button = document.createElement('button');
           button.type = 'button';
           button.className = 'btn-ghost';
           button.textContent = [item.done ? 'Выполнена' : '', item.category, item.text].filter(Boolean).join(' · ');
-          button.addEventListener('click', () => open(item.id));
+          button.addEventListener('click', () => open(item));
           row.append(button);
           items.append(row);
         }
@@ -2001,10 +2016,10 @@
         pagination.hidden = page === 0 && !response.data.more;
       }
 
-      async function open(id) {
+      async function open(item) {
         const version = ++generation;
         status.textContent = 'Загрузка записи…';
-        const response = await request('get', {id});
+        const response = await request('get', {id: item.id, revision: item.revision});
         if (version !== generation) return;
         if (!response.data.ok) {
           message(response, 'Не удалось открыть запись.');
@@ -2023,6 +2038,7 @@
         editor.hidden = false;
         addButton.hidden = true;
         filters.hidden = true;
+        noteSearch.hidden = true;
         textInput.value = item.text || '';
         textInput.placeholder = resource === 'tasks' ? 'Что нужно сделать?' : 'Что нужно записать?';
         doneInput.checked = !!item.done;
@@ -2093,6 +2109,18 @@
           }
         });
       }
+      noteSearch.addEventListener('submit', (event) => {
+        event.preventDefault();
+        noteQuery = searchQuery.value.trim();
+        page = 0;
+        list();
+      });
+      clearSearch.addEventListener('click', () => {
+        searchQuery.value = '';
+        noteQuery = '';
+        page = 0;
+        list();
+      });
       for (const button of filterButtons) {
         button.addEventListener('click', () => {
           const category = button.dataset.noteCategory;
