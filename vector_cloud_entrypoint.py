@@ -178,7 +178,7 @@ class VectorCloudHandler(SimpleHTTPRequestHandler):
             return self._send_json({
                 "ok": True,
                 "status": "healthy",
-                "version": "2.6",
+                "version": "2.6.1",
                 "service": "Vector AI Assistant 2026 24/7",
                 "bot": "@vsr_guard_bot",
                 "owner": "Сергей Романов",

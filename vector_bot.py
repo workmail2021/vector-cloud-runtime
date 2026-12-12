@@ -31,7 +31,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from json_store import read_json, atomic_write_json, locked, JsonStoreError
 
-VECTOR_RELEASE = "#51 v2.6"
+VECTOR_RELEASE = "#51 v2.6.1"
 
 # ═══════════════════════════════════════════════════════════════════
 # Ротируемые логи (5МБ x 3 файла -> vector_bot.log)
