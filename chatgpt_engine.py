@@ -185,9 +185,6 @@ def get_models_markup(user_id=None, is_guest=False):
                     {"text": f"{'[✓] ' if curr_k == 'gemini-3.8-flash' else ''}Gemini 3.8 Flash", "callback_data": "set_model_gemini-3.8-flash"},
                     {"text": f"{'[✓] ' if curr_k == 'gemini-3.1-pro' else ''}Gemini 3.1 Pro", "callback_data": "set_model_gemini-3.1-pro"}
                 ],
-                [
-                    {"text": "К ИИ-Секретарю", "callback_data": "nav_secretary"}
-                ]
             ]
         }
 
@@ -202,7 +199,6 @@ def get_models_markup(user_id=None, is_guest=False):
         ],
         [
             {"text": "Статистика запросов", "callback_data": "sec_gpt_limits"},
-            {"text": "К ИИ-Секретарю", "callback_data": "nav_secretary"}
         ],
         [
             {"text": "« В Главное Меню", "callback_data": "nav_main"}
@@ -238,7 +234,6 @@ def get_limits_markup(is_guest=False):
                 ],
                 [
                     {"text": "Все модели Gemini", "callback_data": "nav_models"},
-                    {"text": "К ИИ-Секретарю", "callback_data": "nav_secretary"}
                 ]
             ]
         }
@@ -256,7 +251,6 @@ def get_limits_markup(is_guest=False):
                 {"text": "Сбросить счетчик", "callback_data": "action_reset_gpt_limits"}
             ],
             [
-                {"text": "К ИИ-Секретарю", "callback_data": "nav_secretary"},
                 {"text": "« В Главное Меню", "callback_data": "nav_main"}
             ]
         ]

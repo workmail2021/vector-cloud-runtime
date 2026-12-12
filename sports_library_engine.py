@@ -381,7 +381,6 @@ def get_library_markup(active_tab="11_authors", active_author=None):
             {"text": "Авторы СФП", "callback_data": "lib_tab_sfp"}
         ])
     keyboard.append([
-        {"text": "К ИИ-Секретарю", "callback_data": "nav_secretary"},
         {"text": "« В Главное Меню", "callback_data": "nav_main"}
     ])
     return {"inline_keyboard": keyboard}

@@ -106,61 +106,10 @@ sr = None
 from vector_tier1_engine import (
     load_tasks, save_tasks, add_task, toggle_task, archive_task, toggle_or_archive_task, delete_task, clear_completed_tasks,
     get_tasks_hud_text, get_tasks_hud_markup,
-    parse_executive_voice_summary, format_executive_summary_card,
-    extract_executive_voice_summary_ai,
     generate_notes_txt_export,
     search_all_ecosystem, format_search_results_card,
     get_morning_briefing_card, get_evening_briefing_card, create_full_system_backup_zip
 )
-
-PENDING_VOICE_TASKS = {}
-
-def format_voice_action_card(v_data):
-    note_id = v_data.get("note_id", "?")
-    cat = v_data.get("category", "Общее")
-    summary = v_data.get("summary", "")
-    tasks = v_data.get("tasks", [])
-    raw = v_data.get("raw_text", "")
-
-    lines = [
-        f"<b>ГОЛОСОВОЙ ИИ-СЕКРЕТАРЬ // ЗАМЕТКА #{note_id}</b>",
-        f"Категория: <b>[{cat.upper()}]</b> • Сохранена на диск",
-        "────────────────────────────────────────",
-        f"<b>СУТЬ:</b> {html.escape(summary)}",
-        ""
-    ]
-
-    if tasks:
-        lines.append("<b>ВЫДЕЛЕННЫЕ ЗАДАЧИ:</b>")
-        for idx, t in enumerate(tasks, 1):
-            st = "[✓] " if t.get("added") else ("[!] " if t.get("priority") == "high" else "[•] ")
-            lines.append(f" {st}<b>#{idx}</b> {html.escape(t['text'])}")
-        lines.append("")
-
-    raw_preview = raw[:1000] + ("..." if len(raw) > 1000 else "")
-    lines.append("<b>Исходный текст:</b>")
-    lines.append(f"<code>{html.escape(raw_preview)}</code>")
-
-    rows = []
-    if tasks:
-        unadded = [i for i, t in enumerate(tasks) if not t.get("added")]
-        for idx, t in enumerate(tasks):
-            t_short = t["text"]
-            if len(t_short) > 28:
-                t_short = t_short[:26] + "..."
-            if t.get("added"):
-                rows.append([{"text": f"[✓] Добавлено: {t_short}", "callback_data": "noop"}])
-            else:
-                rows.append([{"text": f"+ Задача: {t_short}", "callback_data": f"add_vtask_{idx}"}])
-
-        if len(unadded) > 1:
-            rows.append([{"text": "+ Добавить все задачи", "callback_data": "add_vtask_all"}])
-    else:
-        rows.append([{"text": "Сделать заметку задачей", "callback_data": f"note_to_task_{note_id}"}])
-
-    rows.append([{"text": "« К заметкам", "callback_data": "nav_notes"}, {"text": "« В Главное Меню", "callback_data": "nav_main"}])
-
-    return "\n".join(lines), {"inline_keyboard": rows}
 
 from vault_manager import format_vault_summary_html, get_vault_data, save_service_credential, delete_vault_credential_smart, smart_add_credential_from_text
 from email_security_guard import run_security_audit, get_mail_dashboard_text, fetch_inbox_summary, categorize_emails_by_topic, auto_sort_inbox_emails
@@ -169,7 +118,6 @@ from security_guard_module import (
     get_cyber_security_dashboard_text,
     get_cyber_security_markup,
     run_live_cyber_audit,
-    get_guest_rate_limiter
 )
 from cloud_storage_module import (
     get_cloud_dashboard_text,
@@ -206,16 +154,6 @@ from cloud_storage_module import (
     secure_shred_file,
     sync_disk_files_to_cloud_index,
     sanitize_cloud_filename
-)
-from secretary_module import (
-    get_secretary_dashboard_text,
-    get_city_weather_and_timezone,
-    search_travel_tickets,
-    get_taxi_info,
-    summarize_uploaded_document,
-    process_secretary_request,
-    generate_morning_briefing_text,
-    generate_evening_summary_text
 )
 # Lazy loader for video_analyzer to avoid loading OpenCV/MediaPipe at startup
 process_video_upload = None
@@ -342,7 +280,6 @@ NOTES_SELECT_MODE = {}     # chat_id -> set of selected note IDs
 NOTES_BULK_MODE = {}       # chat_id -> bool
 NOTES_PAGE_STATE = {}
 NOTES_PAGE_SIZE = 10
-LAST_EXECUTIVE_SUMMARY = {} # chat_id -> parsed dict of latest voice/text summary
 QUICK_TARGET_CATEGORY = {}  # chat_id -> "Спорт" | "Работа" | "Общее"
 PENDING_SEARCH_IN_CAT = {}  # chat_id -> "Спорт" | "Работа" | "Общее"
 FOLDER_SEARCH_RESULTS = {}  # chat_id -> "search query string"
@@ -1211,7 +1148,7 @@ def get_main_dashboard_markup():
     return {
         "inline_keyboard": [
             [{"text": "Ежедневник", "web_app": {"url": get_diary_mini_app_url()}}],
-            [{"text": "ИИ-Секретарь", "callback_data": "nav_secretary"}, {"text": "Пароли", "callback_data": "nav_pass"}],
+            [{"text": "Пароли", "callback_data": "nav_pass"}],
             [{"text": "Почта", "callback_data": "nav_mail"}],
             [{"text": "Поиск", "callback_data": "nav_search"}, {"text": "Утренний Фокус", "callback_data": "nav_briefing"}]
         ]
@@ -1245,24 +1182,6 @@ def get_video_markup():
 
 def get_cloud_markup():
     return get_cloud_dashboard_markup()
-
-def get_secretary_markup(is_guest=False):
-    if is_guest:
-        return {
-            "inline_keyboard": [
-                [{"text": "Примеры вопросов", "callback_data": "sec_guest_examples"}],
-                [{"text": "Обновить экран", "callback_data": "sec_guest_refresh"}]
-            ]
-        }
-    share_url = "https://t.me/share/url?url=https://t.me/vsr_guard_bot&text=%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82!%20%D0%94%D0%B5%D1%80%D0%B6%D0%B8%20%D1%81%D1%81%D1%8B%D0%BB%D0%BA%D1%83%20%D0%BD%D0%B0%20%D0%98%D0%98-%D0%A1%D0%B5%D0%BA%D1%80%D0%B5%D1%82%D0%B0%D1%80%D1%8C%20%28Gemini%203.8%20Flash%29"
-    return {
-        "inline_keyboard": [
-            [{"text": "Утренний брифинг", "callback_data": "nav_sec_briefing"}, {"text": "Вечерний итог", "callback_data": "nav_sec_evening"}],
-            [{"text": "Ссылка для гостей (Копировать)", "callback_data": "sec_guest_link"}],
-            [{"text": "Поделиться с гостем (В 1 клик)", "url": share_url}],
-            [{"text": "« В Главное Меню", "callback_data": "nav_main"}]
-        ]
-    }
 
 def get_back_button_markup():
     return {
@@ -1429,7 +1348,6 @@ def get_main_dashboard_text():
     return (
         f"<b>ВЕКТОР • МЕНЮ</b> <code>{VECTOR_RELEASE}</code>\n\n"
         "• <b>Ежедневник</b> — календарь, задачи и заметки в Mini App\n"
-        "• <b>ИИ-Секретарь</b> — голосовой ввод и быстрые ответы\n"
         "• <b>Пароли</b> — защищенный сейф логинов и ключей\n"
         "• <b>Почта</b> — входящие письма и уведомления\n\n"
         "<i>Выберите нужный раздел или надиктуйте голос:</i>"
@@ -1774,28 +1692,7 @@ def handle_callback(cb):
     is_guest = (int(chat_id) != AUTHORIZED_CHAT_ID)
 
     if is_guest:
-        if cb_data == "sec_guest_examples":
-            examples_text = (
-                "<b>ПРИМЕРОВ ВОПРОСОВ ДЛЯ ИИ-СЕКРЕТАРЯ:</b>\n\n"
-                "Вы можете задавать любые вопросы текстом или наговаривать их голосом:\n\n"
-                "• <i>«Составь текст коммерческого предложения на поставку стройматериалов»</i>\n"
-                "• <i>«В чем разница между актами КС-2 и КС-3 простыми словами?»</i>\n"
-                "• <i>«Посчитай: 125 000 руб + 20% НДС»</i>\n"
-                "• <i>«Какой сейчас курс юаня и доллара ЦБ РФ?»</i>\n"
-                "• <i>«Как рассчитать буферизацию лактата для боксера?»</i>\n"
-                "• <i>«Найди билеты на поезд Волгоград — Москва»</i>\n\n"
-                "<b>Просто отправьте ваш вопрос прямо в этот чат!</b>"
-            )
-            markup = {
-                "inline_keyboard": [
-                    [{"text": "« Назад к ИИ-Секретарю", "callback_data": "sec_guest_refresh"}]
-                ]
-            }
-            edit_card(chat_id, msg_id, examples_text, markup)
-            return
-        else:
-            edit_card(chat_id, msg_id, get_secretary_dashboard_text(user_id=chat_id, is_guest=True), get_secretary_markup(is_guest=True))
-            return
+        return
 
     if not cb_data.startswith(("diary_add_", "diary_move_")):
         _clear_diary_pending(int(chat_id))
@@ -1893,17 +1790,6 @@ def handle_callback(cb):
             n_id = save_note(pending["text"], note_type=pending.get("type", "текст"), category=cat_chosen)
             answer_cb_async(cb_id, text=f"Сохранено в [{cat_chosen}]!")
             NOTES_CATEGORY_STATE[chat_id] = cat_chosen
-            if pending.get("type") == "голос":
-                parsed_exec = extract_executive_voice_summary_ai(pending["text"])
-                parsed_exec["note_id"] = n_id
-                parsed_exec["category"] = cat_chosen
-                parsed_exec["raw_text"] = pending["text"]
-                PENDING_VOICE_TASKS[chat_id] = parsed_exec
-                LAST_EXECUTIVE_SUMMARY[chat_id] = parsed_exec
-                card_txt, card_mk = format_voice_action_card(parsed_exec)
-                edit_card(chat_id, msg_id, card_txt, card_mk)
-                return
-
             confirm_txt = (
                 f"<b>ЗАМЕТКА #{n_id} СОХРАНЕНА В [{cat_chosen.upper()}]!</b>\n\n"
                 f"<code>{html.escape(pending['text'])}</code>"
@@ -2246,27 +2132,6 @@ def handle_callback(cb):
             "text": "Счетчики расхода успешно сброшены!"
         })
         edit_card(chat_id, msg_id, get_gpt_limits_report_text(user_id=chat_id), get_limits_markup(is_guest=is_guest))
-    elif cb_data == "sec_guest_link":
-        share_url = "https://t.me/share/url?url=https://t.me/vsr_guard_bot&text=%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82!%20%D0%94%D0%B5%D1%80%D0%B6%D0%B8%20%D1%81%D1%81%D1%8B%D0%BB%D0%BA%D1%83%20%D0%BD%D0%B0%20%D0%98%D0%98-%D0%A1%D0%B5%D0%BA%D1%80%D0%B5%D1%82%D0%B0%D1%80%D1%8C%20%28Gemini%203.7%20Flash%29"
-        link_text = (
-            "<b>ССЫЛКА НА ИИ-СЕКРЕТАРЬ ДЛЯ ГОСТЕЙ</b>\n\n"
-            "<b>Прямая ссылка (нажмите на неё, чтобы скопировать):</b>\n"
-            "<code>https://t.me/vsr_guard_bot</code>\n\n"
-            "<b>Гарантия 100% приватности и безопасности:</b>\n"
-            "• Гости получают персональный изолированный доступ к <b>Google Gemini 3.7 Flash High</b>.\n"
-            "• Ваши личные пароли, заметки, задачи, сметы и файлы надежно заблокированы (доступны исключительно вам).\n\n"
-            "<i>Нажмите «Поделиться с гостем», чтобы сразу отправить ссылку в любой чат Telegram!</i>"
-        )
-        markup = {
-            "inline_keyboard": [
-                [{"text": "Поделиться с гостем в Telegram", "url": share_url}],
-                [{"text": "К ИИ-Секретарю", "callback_data": "nav_secretary"}],
-                [{"text": "« В Главное Меню", "callback_data": "nav_main"}]
-            ]
-        }
-        edit_card(chat_id, msg_id, link_text, markup)
-    elif cb_data == "nav_secretary":
-        edit_card(chat_id, msg_id, get_secretary_dashboard_text(user_id=chat_id, is_guest=is_guest), get_secretary_markup(is_guest=is_guest))
     elif cb_data in ["nav_files", "nav_cloud"]:
         answer_cb_async(cb_id)
         edit_card(chat_id, msg_id, get_cloud_dashboard_text(), get_cloud_dashboard_markup())
@@ -2555,24 +2420,6 @@ def handle_callback(cb):
             "text": "<b>УЧЕТ РАСХОДОВ АРХИВИРОВАН:</b>\n\nМодуль сметных расходов перенесен в архив безопасности (Zero-Expenses Standard).",
             "parse_mode": "HTML"
         })
-    elif cb_data == "nav_sec_briefing":
-        briefing_text = generate_morning_briefing_text()
-        briefing_markup = {
-            "inline_keyboard": [
-                [{"text": "К задачам дня", "callback_data": "nav_tasks"}, {"text": "К объектам", "callback_data": "const_objects_list"}],
-                [{"text": "« В раздел «Секретарь»", "callback_data": "nav_secretary"}]
-            ]
-        }
-        edit_card(chat_id, msg_id, briefing_text, briefing_markup)
-    elif cb_data == "nav_sec_evening":
-        evening_text = generate_evening_summary_text()
-        evening_markup = {
-            "inline_keyboard": [
-                [{"text": "К задачам", "callback_data": "nav_tasks"}, {"text": "Заметки", "callback_data": "nav_notes"}],
-                [{"text": "« В раздел «Секретарь»", "callback_data": "nav_secretary"}]
-            ]
-        }
-        edit_card(chat_id, msg_id, evening_text, evening_markup)
     elif cb_data == "nav_tasks" or cb_data == "task_filter_all":
         edit_card(chat_id, msg_id, get_tasks_hud_text("all"), get_tasks_hud_markup("all"))
     elif cb_data.startswith("task_filter_"):
@@ -2604,37 +2451,6 @@ def handle_callback(cb):
             elif archive_task(t_id):
                 answer_cb_async(cb_id, text=f"Задача #{t_id} отправлена в архив!")
             edit_card(chat_id, msg_id, get_tasks_hud_text(f_mode, pg), get_tasks_hud_markup(f_mode, pg))
-    elif cb_data.startswith("add_vtask_"):
-        v_data = PENDING_VOICE_TASKS.get(chat_id)
-        if not v_data or not v_data.get("tasks"):
-            answer_cb_async(cb_id, text="Задачи уже добавлены или устарели")
-            return
-
-        added_count = 0
-        if cb_data == "add_vtask_all":
-            for tk in v_data["tasks"]:
-                if not tk.get("added"):
-                    add_task(tk["text"], category=v_data.get("category", "Общее"), priority=tk.get("priority", "medium"))
-                    tk["added"] = True
-                    added_count += 1
-        else:
-            try:
-                parts = cb_data.split("_")
-                idx = safe_int(parts[2]) if len(parts) > 2 else None
-                if idx is not None and 0 <= idx < len(v_data["tasks"]) and not v_data["tasks"][idx].get("added"):
-                    tk = v_data["tasks"][idx]
-                    add_task(tk["text"], category=v_data.get("category", "Общее"), priority=tk.get("priority", "medium"))
-                    tk["added"] = True
-                    added_count += 1
-            except Exception:
-                pass
-
-        if added_count > 0:
-            answer_cb_async(cb_id, text=f"Добавлено в задачи: {added_count} шт!")
-            card_txt, card_mk = format_voice_action_card(v_data)
-            edit_card(chat_id, msg_id, card_txt, card_mk)
-        else:
-            answer_cb_async(cb_id, text="Задача уже в трекере!")
     elif cb_data.startswith("task_page_"):
         parts = cb_data.split("_")
         f_mode = parts[2] if len(parts) > 2 else "all"
@@ -2659,32 +2475,6 @@ def handle_callback(cb):
             "<i>Поиск работает одновременно по Заметкам, Задачам и Сейфу Паролей.</i>"
         )
         edit_card(chat_id, msg_id, search_prompt_txt, {"inline_keyboard": [[{"text": "« В Главное Меню", "callback_data": "nav_main"}]]})
-    elif cb_data == "exec_save_tasks":
-        last_exec = LAST_EXECUTIVE_SUMMARY.get(chat_id)
-        if last_exec and last_exec.get("tasks"):
-            for tk in last_exec["tasks"]:
-                add_task(tk["text"], category=last_exec.get("category", "Общее"), priority=tk.get("priority", "medium"))
-            answer_cb_async(cb_id, text="Задачи добавлены в трекер!")
-            edit_card(chat_id, msg_id, get_tasks_hud_text("all"), get_tasks_hud_markup("all"))
-        else:
-            answer_cb_async(cb_id, text="[!] Нет задач для сохранения")
-    elif cb_data == "exec_save_note":
-        last_exec = LAST_EXECUTIVE_SUMMARY.get(chat_id)
-        if last_exec:
-            n_id = save_note(last_exec.get("raw_text", ""), note_type="голос", category=last_exec.get("category", "Общее"))
-            answer_cb_async(cb_id, text=f"Заметка #{n_id} сохранена!")
-            edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
-    elif cb_data == "exec_save_channel":
-        last_exec = LAST_EXECUTIVE_SUMMARY.get(chat_id)
-        if last_exec:
-            ch_id = get_cloud_channel()
-            if ch_id:
-                tag = get_cloud_hashtag(last_exec.get("category", "Общее"))
-                msg_text = f"{tag}\n<b>{html.escape(last_exec.get('summary', ''))}</b>\n\n<code>{html.escape(last_exec.get('raw_text', ''))}</code>\n\n<i>Опубликовано из ИИ-Секретаря Вектор</i>"
-                send_api_request("sendMessage", {"chat_id": ch_id, "text": msg_text, "parse_mode": "HTML"})
-                answer_cb_async(cb_id, text="Опубликовано в канал Cloud storage!")
-            else:
-                answer_cb_async(cb_id, text="[!] Канал Cloud storage не привязан")
     elif cb_data == "export_notes_txt":
         txt_path = generate_notes_txt_export()
         if os.path.exists(txt_path):
@@ -3048,11 +2838,12 @@ def _handle_diary_callback_inner(chat_id: int, msg_id: int, cb_data: str, mini_u
     edit_card(chat_id, msg_id, text, markup)
 
 def setup_bot_commands():
+    for language in ("", "ru"):
+        send_api_request("setMyName", {"name": "Вектор", "language_code": language})
     commands_list = [
         {"command": "start", "description": "Главное меню"},
         {"command": "menu", "description": "Панель управления"},
         {"command": "diary", "description": "Ежедневник (Mini App и день)"},
-        {"command": "secretary", "description": "ИИ-Секретарь"},
         {"command": "tasks", "description": "Задачи и дела"},
         {"command": "notes", "description": "База заметок (3 папки)"},
         {"command": "passwords", "description": "Сейф паролей Vault"},
@@ -3084,8 +2875,7 @@ def setup_bot_commands():
     # Установка описания бота без эмодзи (экран "Что умеет этот бот?" до нажатия Start)
     desc = (
         "ВЕКТОР // AI EXECUTIVE ASSISTANT\n\n"
-        "Персональный исполнительный ИИ-помощник:\n"
-        "• ИИ-Секретарь — голосовой ввод и быстрые ответы (Gemini 3.8 Flash)\n"
+        "Персональный органайзер в Telegram:\n"
         "• Задачи — списки дел, чек-листы и поручения\n"
         "• Заметки — база знаний по 3 папкам (Спорт, Работа, Общее)\n"
         "• Пароли — защищенный сейф логинов и ключей\n"
@@ -3094,7 +2884,7 @@ def setup_bot_commands():
     send_api_request("setMyDescription", {"description": desc})
     send_api_request("setMyDescription", {"description": desc, "language_code": "ru"})
 
-    short_desc = "Персональный исполнительный ИИ-ассистент: голосовой ввод, заметки, задачи, пароли и почта."
+    short_desc = "Ежедневник, задачи, заметки, личное облако, пароли и почта."
     send_api_request("setMyShortDescription", {"short_description": short_desc})
     send_api_request("setMyShortDescription", {"short_description": short_desc, "language_code": "ru"})
 
@@ -3102,49 +2892,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
     text_lower = text.lower().strip()
     is_guest = (int(sender_chat_id) != AUTHORIZED_CHAT_ID)
 
-    # ==================== РЕЖИМ ГОСТЯ (ПО ССЫЛКЕ НА ИИ-СЕКРЕТАРЬ) ====================
     if is_guest:
-        # Защита от флуда и DoS: Sliding-Window Rate Limiter (5 запросов / 60 сек)
-        is_allowed, retry_after = get_guest_rate_limiter().check(int(sender_chat_id))
-        if not is_allowed:
-            warn_msg = (
-                f"<b>ПРЕВЫШЕН ЛИМИТ ЗАПРОСОВ</b>\n\n"
-                f"В целях защиты сервиса от перегрузки установлено ограничение: не более 5 вопросов в минуту.\n\n"
-                f"Пожалуйста, подождите <b>{retry_after} сек.</b> перед отправкой следующего сообщения."
-            )
-            send_api_request("sendMessage", {
-                "chat_id": sender_chat_id,
-                "text": warn_msg,
-                "parse_mode": "HTML"
-            })
-            return
-
-        if text_lower in ["/start", "start", "старт", "/menu", "меню", "привет", "начать", "/help"]:
-            welcome_guest = (
-                f"<b>ДОБРО ПОЖАЛОВАТЬ В «ИИ-СЕКРЕТАРЬ»!</b>\n\n"
-                f"Здравствуйте, <b>{html.escape(user_name)}</b>! Вам открыт персональный доступ к передовой нейросети:\n\n"
-                "• <b>Google Gemini 3.7 Flash High</b> (Google DeepMind • Безлимит 24/7)\n\n"
-                "<b>Как пользоваться:</b>\n"
-                "1. Задайте любой вопрос текстом или надиктуйте голосовое сообщение в Telegram.\n"
-                "2. ИИ моментально найдет информацию, составит документ, посчитает смету или решит задачу!"
-            )
-            send_api_request("sendMessage", {
-                "chat_id": sender_chat_id,
-                "text": welcome_guest,
-                "parse_mode": "HTML",
-                "reply_markup": get_secretary_markup(is_guest=True)
-            })
-            return
-
-        # Любой вопрос от гостя (текст или голос) -> напрямую в ИИ-Секретарь
-        send_api_request("sendChatAction", {"chat_id": sender_chat_id, "action": "typing"})
-        sec_text = process_secretary_request(text, user_id=sender_chat_id, user_name=user_name)
-        send_api_request("sendMessage", {
-            "chat_id": sender_chat_id,
-            "text": sec_text,
-            "parse_mode": "HTML",
-            "reply_markup": get_secretary_markup(is_guest=True)
-        })
         return
 
     # ==================== РЕЖИМ ВЛАДЕЛЬЦА (СЕРГЕЙ РОМАНОВ) ====================
@@ -3418,15 +3166,6 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             })
             return
 
-    # 0.0 ПРЯМОЙ ЗАПРОС К ИИ-СЕКРЕТАРЮ (/ai, /gemini, ии..., спроси вектор...)
-    if text_lower.startswith(('/gemini', '/ai', 'gemini ', 'ии ', '/gpt', 'gpt ', '/rag', 'спроси вектор', 'вектор,', 'вектор ')):
-        prompt_query = re.sub(r'^(?:/gemini|/ai|gemini|ии|/gpt|gpt|/rag|спроси вектор|вектор,?)\s*', '', text, flags=re.I).strip()
-        if prompt_query:
-            send_api_request("sendChatAction", {"chat_id": sender_chat_id, "action": "typing"})
-            ans = process_secretary_request(prompt_query, user_id=sender_chat_id)
-            send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": ans, "parse_mode": "HTML", "reply_markup": get_secretary_markup()})
-            return
-
     # 0.0a ПОИСК ВНУТРИ ПАПКИ ЗАМЕТОК
     pending_search_cat = PENDING_SEARCH_IN_CAT.pop(sender_chat_id, None)
     if pending_search_cat and not text.startswith("/"):
@@ -3502,9 +3241,6 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             "<i>Просто отправьте текст или надиктуйте голос в чат в любой момент!</i>"
         )
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": help_text, "parse_mode": "HTML", "reply_markup": get_main_dashboard_markup()})
-        return
-    elif text_lower in ["/secretary", "/секретарь", "секретарь"]:
-        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": get_secretary_dashboard_text(), "parse_mode": "HTML", "reply_markup": get_secretary_markup()})
         return
     elif text_lower in ["/work", "/работа", "работа", "/construction", "/стройконтроль", "стройконтроль", "стройка", "прораб"]:
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": get_construction_dashboard_text(), "parse_mode": "HTML", "reply_markup": get_construction_markup()})
@@ -3589,12 +3325,6 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             )
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": res_text, "parse_mode": "HTML", "reply_markup": get_passwords_markup()})
             return
-    if any(kw in text_lower for kw in ["погода", "часовой пояс", "время в", "градус", "билет", "поезд", "самолет", "самолёт", "такси", "рейс", "выжимка", "найди", "найти"]):
-        send_api_request("sendChatAction", {"chat_id": sender_chat_id, "action": "typing"})
-        sec_text = process_secretary_request(text)
-        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": sec_text, "parse_mode": "HTML", "reply_markup": get_secretary_markup()})
-        return
-
     # 1. ДОБАВЛЕНИЕ УСТРОЙСТВА В БЕЛЫЙ СПИСОК WI-FI ("имя 192.168.68.105 Планшет")
     if any(kw in text_lower for kw in ["белый список", "назвать устройство", "имя устройства", "назови"]):
         match = re.search(r'([0-9a-fA-F:\.]{7,17})[\s:]+(.+)', text)
@@ -3762,17 +3492,6 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         if target_cat:
             note_id = save_note(clean_note_text, note_type="голос" if is_voice else "текст", category=target_cat)
             NOTES_CATEGORY_STATE[sender_chat_id] = target_cat
-            if is_voice:
-                parsed_exec = extract_executive_voice_summary_ai(clean_note_text)
-                parsed_exec["note_id"] = note_id
-                parsed_exec["category"] = target_cat
-                parsed_exec["raw_text"] = clean_note_text
-                PENDING_VOICE_TASKS[sender_chat_id] = parsed_exec
-                LAST_EXECUTIVE_SUMMARY[sender_chat_id] = parsed_exec
-                card_txt, card_mk = format_voice_action_card(parsed_exec)
-                send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": card_txt, "parse_mode": "HTML", "reply_markup": card_mk})
-                return
-
             confirm_text = (
                 f"<b>ЗАМЕТКА #{note_id} СОХРАНЕНА В ПАПКУ [{target_cat.upper()}]!</b>\n\n"
                 f"<code>{html.escape(clean_note_text)}</code>\n\n"
@@ -3806,32 +3525,21 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": prompt_text, "parse_mode": "HTML", "reply_markup": markup})
             return
 
-# 9. ВСЕ ОСТАЛЬНЫЕ ЗАПРОСЫ И ЗАДАЧИ -> НАПРЯМУЮ В ИИ-СЕКРЕТАРЬ / EXECUTIVE SUMMARY (TIER-1)
     elif text:
         if is_voice:
-            # 1. Сохраняем заметку на диск в Markdown и в notes.json
-            target_cat = classify_note_category(text) or "Общее"
-            note_id = save_note(text, note_type="голос", category=target_cat)
-            NOTES_CATEGORY_STATE[sender_chat_id] = target_cat
-
-            # 2. Извлекаем суть в 1 строку и Action Items через Gemini Flash
-            parsed_exec = extract_executive_voice_summary_ai(text)
-            parsed_exec["note_id"] = note_id
-            parsed_exec["category"] = target_cat
-            parsed_exec["raw_text"] = text
-
-            PENDING_VOICE_TASKS[sender_chat_id] = parsed_exec
-            LAST_EXECUTIVE_SUMMARY[sender_chat_id] = parsed_exec
-
-            # 3. Интерактивная карточка с кнопками добавления поручений в tasks.json в 1 клик
-            card_txt, card_mk = format_voice_action_card(parsed_exec)
-            send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": card_txt, "parse_mode": "HTML", "reply_markup": card_mk})
-            return
+            category = classify_note_category(text) or "Общее"
+            note_id = save_note(text, note_type="голос", category=category)
+            send_api_request("sendMessage", {
+                "chat_id": sender_chat_id,
+                "text": f"Голосовая заметка #{note_id} сохранена в теме «{html.escape(category)}».",
+                "reply_markup": get_notes_markup(sender_chat_id),
+            })
         else:
-            send_api_request("sendChatAction", {"chat_id": sender_chat_id, "action": "typing"})
-            sec_text = process_secretary_request(text)
-            send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": sec_text, "parse_mode": "HTML", "reply_markup": get_secretary_markup()})
-            return
+            send_api_request("sendMessage", {
+                "chat_id": sender_chat_id,
+                "text": "Выберите раздел через /menu или используйте команды /diary, /tasks и /notes.",
+            })
+
 
 def download_telegram_file(file_id, file_name):
     """ Скачивает любой файл из Telegram Bot API в DOWNLOAD_DIR """
@@ -3914,7 +3622,10 @@ def process_single_update(update):
         for k in stale:
             del _last_message[k]
 
-    # 1. ГОЛОСОВЫЕ СООБЩЕНИЯ (Работают для всех: владельца и гостей)
+    if int(sender_chat_id) != AUTHORIZED_CHAT_ID:
+        return
+
+    # 1. ГОЛОСОВЫЕ СООБЩЕНИЯ
     if "voice" in msg:
         file_id = msg["voice"]["file_id"]
         ogg_path, recognized_text = download_and_transcribe_voice(file_id, update_id)
@@ -3927,21 +3638,6 @@ def process_single_update(update):
             else:
                 confirm_text = "[!] Не удалось распознать голос. Попробуйте надиктовать еще раз или напишите текстом!"
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": confirm_text, "parse_mode": "HTML"})
-        return
-
-    # Если гость прислал текстовое сообщение, команду или медиафайл
-    if int(sender_chat_id) != AUTHORIZED_CHAT_ID:
-        # Защита от несанкционированной загрузки файлов в личное хранилище
-        if any(k in msg for k in ["photo", "video", "video_note", "document", "audio"]):
-            send_api_request("sendMessage", {
-                "chat_id": sender_chat_id,
-                "text": "<b>ДОСТУП ОГРАНИЧЕН</b>\n\nЗагрузка и сохранение файлов в Личное Облако доступны только владельцу ассистента. Вы можете задавать любые вопросы ИИ-Секретарю текстом или голосовым сообщением!",
-                "parse_mode": "HTML"
-            })
-            return
-        raw_text = (msg.get("text") or caption or "").strip()
-        if raw_text:
-            process_command_text(sender_chat_id, raw_text, is_voice=False, user_name=user_name)
         return
 
     # 2. ВИДЕОФАЙЛЫ (MP4, MOV, AVI, MKV)
@@ -4151,10 +3847,6 @@ def process_single_update(update):
             )
             if rec_text:
                 out_msg += f"<b>Расшифровка речи:</b>\n<i>«{html.escape(rec_text)}»</i>\n\n"
-                parsed_exec = parse_executive_voice_summary(rec_text)
-                LAST_EXECUTIVE_SUMMARY[sender_chat_id] = parsed_exec
-                card_txt, card_mk = format_executive_summary_card(parsed_exec)
-                send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": card_txt, "parse_mode": "HTML", "reply_markup": card_mk})
             out_msg += f"<i>Файл сохранен в Ваше Личное Облако.</i>"
             
             upload_markup = {
@@ -4240,7 +3932,6 @@ def process_single_update(update):
                 explicit_c, _ = detect_explicit_cloud_category(caption)
                 target_cat = explicit_c or detect_category(caption or file_name)
                 c_entry = save_file_to_cloud(dest_path, file_name, category=target_cat)
-                summary_text = summarize_uploaded_document(dest_path, file_name)
                 cat_name = c_entry.get('category', target_cat)
                 tag = get_cloud_hashtag(cat_name)
                 
@@ -4258,7 +3949,6 @@ def process_single_update(update):
                     f"• Название: <b>{html.escape(file_name)}</b>\n"
                     f"• Папка: <b>{cat_name}</b> (хэштег: <code>{tag}</code>)\n"
                     f"• ID в Облаке: <b>#{c_entry['id']}</b>\n\n"
-                    f"{summary_text}\n\n"
                     f"<i>Файл зафиксирован. Чтобы сменить папку, нажмите кнопку:</i>"
                 )
                 upload_markup = {

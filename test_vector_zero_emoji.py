@@ -137,7 +137,6 @@ class TestVectorZeroEmoji(unittest.TestCase):
             "logger_engine.py",
             "notes_module.py",
             "pc_control_engine.py",
-            "secretary_module.py",
             "security_guard_module.py",
             "security_watchdog.py",
             "sports_library_engine.py",
