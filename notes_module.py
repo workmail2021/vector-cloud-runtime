@@ -176,6 +176,22 @@ def load_notes():
                 pass
         return _NOTES_CACHE or []
 
+def is_test_note(item_or_text):
+    """Строгая проверка на тестовые заметки (как в text, так и в title)"""
+    if isinstance(item_or_text, dict):
+        text = f"{item_or_text.get('text', '')} {item_or_text.get('title', '')}"
+    else:
+        text = str(item_or_text or "")
+    lower = text.lower()
+    return any(marker in lower for marker in [
+        "тестовая заметка",
+        "тестовой заметк",
+        "тестовую заметк",
+        "test_note",
+        "test note",
+        "[test]"
+    ])
+
 def save_notes(notes_list, sync_md=False):
     """
     Атомарно сохраняет список заметок в JSON с автоматическим бэкапом.
@@ -289,46 +305,52 @@ def delete_note_markdown_file(note):
             except Exception:
                 pass
 
-def add_note(note_text, note_type="текст", category=None, tags=None):
+def add_note(note_text, note_type="текст", category=None, tags=None, *, workspace_create_key=None):
     """
     Добавляет новую заметку в базу с автоклассификацией и сохранением в Markdown.
     """
-    invalidate_notes_cache()
-    notes = load_notes()
-    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    
-    if not category:
-        category = classify_note_category(note_text) or "Общее"
+    is_prod = False
+    try:
+        is_prod = (os.path.abspath(NOTES_PATH) == os.path.abspath(os.path.join(PROJECT_ROOT, "notes.json")))
+    except Exception:
+        pass
+    if is_prod and is_test_note(note_text):
+        raise ValueError(f"[SAFETY BLOCK] Запрещено сохранять тестовую заметку в боевую базу notes.json: {str(note_text)[:50]}")
 
-    extracted_tags = extract_tags_from_text(note_text)
-    if tags:
-        if isinstance(tags, str):
-            tags = [t.strip().lstrip("#") for t in tags.split(",") if t.strip()]
-        all_tags = sorted(list(set(extracted_tags + [t.lower() for t in tags])))
-    else:
-        all_tags = extracted_tags
+    with locked(NOTES_PATH):
+        invalidate_notes_cache()
+        notes = load_notes()
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
 
-    new_id = len(notes) + 1
-    new_note = {
-        "id": new_id,
-        "time": timestamp,
-        "date": timestamp,
-        "text": note_text.strip(),
-        "type": note_type,
-        "category": category,
-        "tags": all_tags
-    }
-    
-    notes.append(new_note)
-    reindex_notes(notes)
-    
-    # Синхронизация созданной заметки
-    for n in notes:
-        if n["id"] == len(notes):
-            sync_note_markdown_file(n)
-            
-    save_notes(notes)
-    return new_note
+        if not category:
+            category = classify_note_category(note_text) or "Общее"
+
+        extracted_tags = extract_tags_from_text(note_text)
+        if tags:
+            if isinstance(tags, str):
+                tags = [t.strip().lstrip("#") for t in tags.split(",") if t.strip()]
+            all_tags = sorted(list(set(extracted_tags + [t.lower() for t in tags])))
+        else:
+            all_tags = extracted_tags
+
+        new_id = recycle_store.allocate_id(NOTES_PATH, notes)
+        new_note = {
+            "id": new_id,
+            "record_uid": uuid4().hex,
+            "time": timestamp,
+            "date": timestamp,
+            "text": note_text.strip(),
+            "type": note_type,
+            "category": category,
+            "tags": all_tags
+        }
+
+        if workspace_create_key:
+            new_note["workspace_create_key"] = workspace_create_key
+        notes.append(new_note)
+        sync_note_markdown_file(new_note)
+        save_notes(notes)
+        return new_note
 
 # Совместимость с сигнатурой векторного бота
 save_note = add_note
@@ -414,50 +436,24 @@ def move_note_category(note_id, new_category):
     return target_note
 
 def delete_single_note(note_id):
-    """Удаляет одну заметку и переиндексирует оставшиеся."""
-    invalidate_notes_cache()
-    notes = load_notes()
-    note_id = int(note_id)
-    target_note = None
-    
-    for n in notes:
-        if n.get("id") == note_id:
-            target_note = n
-            break
-            
-    if target_note:
-        delete_note_markdown_file(target_note)
-        
-    new_notes = [n for n in notes if n.get("id") != note_id]
-    deleted = len(new_notes) < len(notes)
-    if deleted:
-        reindex_notes(new_notes)
-        for n in new_notes:
-            sync_note_markdown_file(n)
-        save_notes(new_notes)
-    return deleted
+    return bool(delete_multiple_notes((note_id,)))
 
 delete_note = delete_single_note
 
-def delete_multiple_notes(note_ids):
-    """Пакетно удаляет несколько заметок по их ID."""
-    invalidate_notes_cache()
-    notes = load_notes()
-    ids_to_del = set(int(x) for x in note_ids)
-    
-    for n in notes:
-        if n.get("id") in ids_to_del:
-            delete_note_markdown_file(n)
-            
-    deleted_ids = [n["id"] for n in notes if n.get("id") in ids_to_del]
-    new_notes = [n for n in notes if n.get("id") not in ids_to_del]
-    
-    reindex_notes(new_notes)
-    for n in new_notes:
-        sync_note_markdown_file(n)
-        
-    save_notes(new_notes)
-    return deleted_ids
+def delete_multiple_notes(note_ids=None):
+    ids = None if note_ids is None else {int(value) for value in note_ids}
+    with locked(NOTES_PATH):
+        invalidate_notes_cache()
+        records = load_notes()
+        selected = [record for record in records if ids is None or record["id"] in ids]
+        if not selected:
+            return []
+        removed_ids = {record["id"] for record in selected}
+        recycle_store.remember(NOTES_PATH, records, selected, save_notes)
+        save_notes([record for record in records if record["id"] not in removed_ids])
+        for record in selected:
+            delete_note_markdown_file(record)
+        return [record["id"] for record in selected]
 
 def merge_notes(note_ids, new_category=None):
     """Объединяет несколько заметок в одну единую заметку."""
@@ -679,7 +675,7 @@ def get_notes_dashboard_markup(chat_id=None, cat_state="overview", is_bulk=False
             for n in page_notes:
                 is_sel = n["id"] in selected_ids
                 b_text = f"[✓] #{n['id']}" if is_sel else f"[ ] #{n['id']}"
-                sel_buttons.append({"text": b_text, "callback_data": f"note_sel_toggle_{n['id']}"})
+                sel_buttons.append({"text": b_text, "callback_data": f"note_trash_select_{n['id']}"})
                 if len(sel_buttons) == 3:
                     rows.append(sel_buttons)
                     sel_buttons = []
@@ -700,7 +696,7 @@ def get_notes_dashboard_markup(chat_id=None, cat_state="overview", is_bulk=False
 
         if len(selected_ids) > 0:
             rows.append([
-                {"text": f"Удалить выбранные ({len(selected_ids)} шт)", "callback_data": "note_bulk_delete_confirm"}
+                {"text": f"Удалить выбранные ({len(selected_ids)} шт)", "callback_data": "note_trash_bulk_confirm"}
             ])
 
         rows.append([
@@ -776,7 +772,7 @@ def get_note_detail_markup(note_id):
             ],
             [
                 {"text": "Дописать в заметку", "callback_data": f"note_append_hint_{n_id}"},
-                {"text": "Удалить эту заметку", "callback_data": f"note_delete_{n_id}"}
+                {"text": "Удалить эту заметку", "callback_data": f"note_trash_{n_id}"}
             ],
             [
                 {"text": f"« В папку [{cat}]", "callback_data": f"notes_cat_{cat}"},

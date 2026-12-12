@@ -894,38 +894,9 @@ def move_note_category(note_id, new_category):
         return target_note
 
 def save_note(note_text, note_type="текст", category=None):
-    is_prod = False
-    try:
-        is_prod = (os.path.abspath(NOTES_PATH) == os.path.abspath(os.path.join(PROJECT_ROOT, "notes.json")))
-    except Exception:
-        pass
-    if is_prod and is_test_note(note_text):
-        raise ValueError(f"[SAFETY BLOCK] Запрещено сохранять тестовую заметку в боевую базу notes.json: {str(note_text)[:50]}")
+    import notes_module
 
-    with locked(NOTES_PATH):
-        invalidate_notes_cache()
-        notes = load_notes()
-        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        
-        if not category:
-            category = classify_note_category(note_text) or "Общее"
-
-        new_note = {
-            "id": len(notes) + 1,
-            "time": timestamp,
-            "text": note_text,
-            "type": note_type,
-            "category": category
-        }
-        notes.append(new_note)
-        reindex_notes(notes)
-        
-        for n in notes:
-            if n["id"] == len(notes):
-                sync_note_markdown_file(n)
-                
-        atomic_write_json(NOTES_PATH, notes)
-        return len(notes)
+    return notes_module.add_note(note_text, note_type=note_type, category=category)["id"]
 
 def append_text_to_note(note_id, extra_text):
     with locked(NOTES_PATH):
@@ -961,42 +932,18 @@ def replace_note_text(note_id, new_text):
         return updated
 
 def delete_single_note(note_id):
-    with locked(NOTES_PATH):
-        invalidate_notes_cache()
-        notes = load_notes()
-        target_note = None
-        for n in notes:
-            if n.get("id") == note_id:
-                target_note = n
-                break
-        if target_note:
-            delete_note_markdown_file(target_note)
-        new_notes = [n for n in notes if n.get("id") != note_id]
-        deleted = len(new_notes) < len(notes)
-        if deleted:
-            reindex_notes(new_notes)
-            for n in new_notes:
-                sync_note_markdown_file(n)
-            atomic_write_json(NOTES_PATH, new_notes)
-        return deleted
+    import notes_module
+
+    return notes_module.delete_single_note(note_id)
 
 def delete_multiple_notes(note_ids):
-    with locked(NOTES_PATH):
-        invalidate_notes_cache()
-        notes = load_notes()
-        ids_to_del = set(note_ids)
-        for n in notes:
-            if n.get("id") in ids_to_del:
-                delete_note_markdown_file(n)
-        deleted_ids = [n["id"] for n in notes if n.get("id") in ids_to_del]
-        new_notes = [n for n in notes if n.get("id") not in ids_to_del]
-        reindex_notes(new_notes)
-        for n in new_notes:
-            sync_note_markdown_file(n)
-        atomic_write_json(NOTES_PATH, new_notes)
-        return deleted_ids
+    import notes_module
+
+    return notes_module.delete_multiple_notes(note_ids)
 
 def merge_notes(note_ids):
+    import recycle_store
+
     with locked(NOTES_PATH):
         invalidate_notes_cache()
         notes = load_notes()
@@ -1004,6 +951,7 @@ def merge_notes(note_ids):
         if len(target_notes) < 2:
             return False, "Для объединения укажите хотя бы 2 заметки (например: <code>Объединить 1, 2</code>)."
 
+        recycle_store.reserve_ids(NOTES_PATH, notes)
         combined_text = "\n\n".join([f"[Заметка #{n['id']}]:\n{n['text']}" for n in target_notes])
         first_id = target_notes[0]["id"]
         
@@ -1020,7 +968,6 @@ def merge_notes(note_ids):
                 delete_note_markdown_file(n)
                 
         remaining_notes = [n for n in notes if n["id"] not in other_ids]
-        reindex_notes(remaining_notes)
         for n in remaining_notes:
             sync_note_markdown_file(n)
 
@@ -1050,13 +997,10 @@ def toggle_note_status(note_id):
         return None
 
 def clear_all_notes():
-    with locked(NOTES_PATH):
-        invalidate_notes_cache()
-        notes = load_notes()
-        for n in notes:
-            delete_note_markdown_file(n)
-        atomic_write_json(NOTES_PATH, [])
-        return True
+    import notes_module
+
+    notes_module.delete_multiple_notes()
+    return True
 
 def get_note_by_id(note_id):
     notes = load_notes()
@@ -1375,7 +1319,7 @@ def get_notes_markup(chat_id):
             for n in page_notes:
                 is_sel = n["id"] in selected_ids
                 b_text = f"[✓] #{n['id']}" if is_sel else f"[ ] #{n['id']}"
-                sel_buttons.append({"text": b_text, "callback_data": f"note_sel_toggle_{n['id']}"})
+                sel_buttons.append({"text": b_text, "callback_data": f"note_trash_select_{n['id']}"})
                 if len(sel_buttons) == 3:
                     rows.append(sel_buttons)
                     sel_buttons = []
@@ -1396,7 +1340,7 @@ def get_notes_markup(chat_id):
 
         if len(selected_ids) > 0:
             rows.append([
-                {"text": f"УДАЛИТЬ ВЫБРАННЫЕ ({len(selected_ids)} шт)", "callback_data": "note_bulk_delete_confirm"}
+                {"text": f"УДАЛИТЬ ВЫБРАННЫЕ ({len(selected_ids)} шт)", "callback_data": "note_trash_bulk_confirm"}
             ])
 
         rows.append([
@@ -1460,7 +1404,7 @@ def get_note_detail_markup(note):
     return {
         "inline_keyboard": [
             [{"text": "Скопировать текст", "callback_data": f"note_send_raw_{n_id}"}, {"text": "Сменить папку", "callback_data": f"note_move_prompt_{n_id}"}],
-            [{"text": "Дописать в заметку", "callback_data": f"note_append_hint_{n_id}"}, {"text": "Удалить", "callback_data": f"note_delete_{n_id}"}],
+            [{"text": "Дописать в заметку", "callback_data": f"note_append_hint_{n_id}"}, {"text": "Удалить", "callback_data": f"note_trash_{n_id}"}],
             [{"text": f"« В папку [{cat}]", "callback_data": f"notes_cat_{cat}"}, {"text": "« В Главное Меню", "callback_data": "nav_main"}]
         ]
     }
@@ -1906,8 +1850,8 @@ def handle_callback(cb):
         NOTES_SELECT_MODE[chat_id] = set()
         answer_cb_async(cb_id, text="Обычный режим")
         edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
-    elif cb_data.startswith("note_sel_toggle_"):
-        n_id = safe_int(cb_data.replace("note_sel_toggle_", ""))
+    elif cb_data.startswith("note_trash_select_"):
+        n_id = safe_int(cb_data.replace("note_trash_select_", ""))
         if n_id is not None:
             sel = NOTES_SELECT_MODE.setdefault(chat_id, set())
             if n_id in sel:
@@ -1932,13 +1876,13 @@ def handle_callback(cb):
         NOTES_SELECT_MODE[chat_id] = set()
         answer_cb_async(cb_id, text="Выбор сброшен")
         edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
-    elif cb_data == "note_bulk_delete_confirm":
+    elif cb_data == "note_trash_bulk_confirm":
         sel_ids = list(NOTES_SELECT_MODE.get(chat_id, set()))
         if sel_ids:
             deleted_ids = delete_multiple_notes(sel_ids)
             NOTES_SELECT_MODE[chat_id] = set()
             NOTES_BULK_MODE[chat_id] = False
-            answer_cb_async(cb_id, text=f"Успешно удалено {len(deleted_ids)} заметок!")
+            answer_cb_async(cb_id, text=f"В корзину перемещено заметок: {len(deleted_ids)}.")
             edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
         else:
             answer_cb_async(cb_id, text="[!] Сначала отметьте хотя бы одну заметку!")
@@ -2046,10 +1990,13 @@ def handle_callback(cb):
                 "parse_mode": "HTML"
             })
     elif cb_data.startswith("note_delete_"):
-        n_id = safe_int(cb_data.replace("note_delete_", ""))
+        answer_cb_async(cb_id, text="Карточка устарела. Откройте заметку заново.")
+        edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
+    elif cb_data.startswith("note_trash_"):
+        n_id = safe_int(cb_data.removeprefix("note_trash_"))
         if n_id:
-            delete_single_note(n_id)
-            answer_cb_async(cb_id, text=f"Заметка #{n_id} удалена!")
+            if delete_single_note(n_id):
+                answer_cb_async(cb_id, text=f"Заметка #{n_id} в корзине на 30 дней.")
         edit_card(chat_id, msg_id, get_notes_text(chat_id), get_notes_markup(chat_id))
     elif cb_data.startswith("note_append_hint_"):
         n_id = safe_int(cb_data.replace("note_append_hint_", ""))
@@ -2645,18 +2592,17 @@ def handle_callback(cb):
                     st_txt = f"[v] Задача #{t_id} выполнена!"
                 answer_cb_async(cb_id, text=st_txt)
             edit_card(chat_id, msg_id, get_tasks_hud_text(f_mode, pg), get_tasks_hud_markup(f_mode, pg))
-    elif cb_data.startswith("task_del_"):
+    elif cb_data.startswith(("task_del_", "task_trash_")):
         parts = cb_data.split("_")
         t_id = safe_int(parts[2]) if len(parts) > 2 else None
         if t_id is not None:
             f_mode = parts[3] if len(parts) > 3 else "all"
             pg = safe_int(parts[4], 1) if len(parts) > 4 else 1
-            archived = archive_task(t_id)
-            if archived:
+            if parts[1] == "trash":
+                if delete_task(t_id):
+                    answer_cb_async(cb_id, text=f"Задача #{t_id} в корзине на 30 дней.")
+            elif archive_task(t_id):
                 answer_cb_async(cb_id, text=f"Задача #{t_id} отправлена в архив!")
-            else:
-                delete_task(t_id)
-                answer_cb_async(cb_id, text=f"Задача #{t_id} удалена!")
             edit_card(chat_id, msg_id, get_tasks_hud_text(f_mode, pg), get_tasks_hud_markup(f_mode, pg))
     elif cb_data.startswith("add_vtask_"):
         v_data = PENDING_VOICE_TASKS.get(chat_id)
@@ -3723,13 +3669,13 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
     # 6. МНОЖЕСТВЕННОЕ УДАЛЕНИЕ ЗАМЕТОК (С АВТО-ПЕРЕИНДЕКСАЦИЕЙ)
     elif any(kw in text_lower for kw in ["очисти все заметки", "очистить все заметки", "удали все заметки", "очистить заметки"]):
         clear_all_notes()
-        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": "<b>Все заметки были успешно удалены!</b>", "parse_mode": "HTML"})
+        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": "<b>Все заметки перемещены в корзину Mini App на 30 дней.</b>", "parse_mode": "HTML"})
         return
     elif any(kw in text_lower for kw in ["удали заметку", "удалить заметку", "стереть заметку", "удали заметки", "удалить заметки"]):
         nums = [int(n) for n in re.findall(r'\d+', text)]
         if nums:
             del_ids = delete_multiple_notes(nums)
-            res_text = f"<b>Заметки #{', #'.join(map(str, del_ids))} удалены. Список автоматически перенумерован (1, 2, 3...)!</b>" if del_ids else "[!] Указанные заметки не найдены."
+            res_text = f"<b>Заметки #{', #'.join(map(str, del_ids))} удалены. Восстановление доступно в Mini App 30 дней.</b>" if del_ids else "[!] Указанные заметки не найдены."
         else:
             res_text = "[!] Укажите номера заметок, например: <code>Удали заметки 1, 2, 5</code>"
         send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": res_text, "parse_mode": "HTML"})
@@ -3791,7 +3737,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
             confirm_text = (
                 f"<b>УДАЛЕНО ЗАМЕТОК: {len(deleted_ids)} шт!</b>\n\n"
                 f"Удалены номера: <code>#{', #'.join(map(str, deleted_ids))}</code>\n"
-                f"<i>Файлы на диске и записи в базе очищены. База переиндексирована!</i>"
+                f"<i>Записи в корзине Mini App на 30 дней.</i>"
             )
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": confirm_text, "parse_mode": "HTML", "reply_markup": get_notes_markup(sender_chat_id)})
             return

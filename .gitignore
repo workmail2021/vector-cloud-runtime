@@ -33,3 +33,7 @@ cloud_channel.json
 Переданное_с_телефона/
 assets/
 data_backup/
+
+# Private deleted records and their locks
+*.json.recycle
+*.json.recycle.lock

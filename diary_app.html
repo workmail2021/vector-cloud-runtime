@@ -638,6 +638,7 @@
     <button type="button" class="pill active" data-workspace="diary" aria-pressed="true">Ежедневник</button>
     <button type="button" class="pill" data-workspace="tasks" aria-pressed="false">Задачи</button>
     <button type="button" class="pill" data-workspace="notes" aria-pressed="false">Заметки</button>
+    <button type="button" class="pill" data-workspace="trash" aria-pressed="false">Корзина</button>
   </nav>
   <section id="workspace-panel" class="workspace-panel" hidden>
     <h1 id="workspace-title"></h1>
@@ -1982,7 +1983,7 @@
         current = null;
         lastRequest = null;
         editor.hidden = true;
-        addButton.hidden = false;
+        addButton.hidden = resource === 'trash';
         filters.hidden = resource !== 'notes';
         noteSearch.hidden = resource !== 'notes';
         clearSearch.hidden = !noteQuery;
@@ -1991,7 +1992,7 @@
         items.replaceChildren();
         status.textContent = 'Загрузка…';
         const params = resource === 'notes' ? {page, category: noteCategory, query: noteQuery} : {page};
-        const response = await request('list', params);
+        const response = await request(resource === 'trash' ? 'trash_list' : 'list', params);
         if (version !== generation) return;
         if (!response.data.ok) {
           message(response, 'Не удалось прочитать список.');
@@ -2000,9 +2001,27 @@
         }
         status.textContent = response.data.items.length ? '' : (resource === 'notes' && noteQuery
           ? 'По этому запросу ничего не найдено.' : resource === 'notes' && noteCategory
-            ? 'В этой теме пока нет заметок.' : 'Список пуст.');
+            ? 'В этой теме пока нет заметок.' : resource === 'trash' ? 'Корзина пуста.' : 'Список пуст.');
         for (const item of response.data.items) {
           const row = document.createElement('li');
+          if (resource === 'trash') {
+            const description = document.createElement('p');
+            const expires = new Date(item.expires_at * 1000).toLocaleString('ru-RU', {
+              timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'short'
+            });
+            description.textContent = [
+              item.resource === 'tasks' ? 'Задача' : 'Заметка', item.category, item.text,
+              'Восстановить до ' + expires + ' МСК'
+            ].filter(Boolean).join(' · ');
+            const restoreButton = document.createElement('button');
+            restoreButton.type = 'button';
+            restoreButton.className = 'btn-ghost';
+            restoreButton.textContent = 'Восстановить';
+            restoreButton.addEventListener('click', () => restoreItem(item));
+            row.append(description, restoreButton);
+            items.append(row);
+            continue;
+          }
           const button = document.createElement('button');
           button.type = 'button';
           button.className = 'btn-ghost';
@@ -2014,6 +2033,28 @@
         byId('workspace-previous').disabled = page === 0;
         byId('workspace-next').disabled = !response.data.more;
         pagination.hidden = page === 0 && !response.data.more;
+      }
+
+      async function restoreItem(item) {
+        if (busy) return;
+        busy = true;
+        status.textContent = 'Восстановление…';
+        const response = await request('restore', {resource: item.resource, key: item.key});
+        busy = false;
+        if (!response.data.ok) {
+          message(response, 'Не удалось восстановить запись. Повтори попытку.');
+          if (response.data.error === 'trash_expired') {
+            status.textContent = 'Срок хранения истёк. Обнови корзину.';
+            retryList.hidden = false;
+          }
+          return;
+        }
+        await list();
+        if (!items.childElementCount && page > 0 && resource === 'trash') {
+          page--;
+          await list();
+        }
+        if (resource === 'trash') status.textContent = 'Запись восстановлена.';
       }
 
       async function open(item) {
@@ -2052,7 +2093,7 @@
 
       async function mutate(action) {
         if (!current || busy) return;
-        if (action === 'delete' && !window.confirm('Удалить эту запись из Mini App и бота?')) return;
+        if (action === 'delete' && !window.confirm('Переместить запись в корзину на 30 дней?')) return;
         const data = action === 'create'
           ? {category: categoryInput.value}
           : {id: current.id, revision: current.revision};

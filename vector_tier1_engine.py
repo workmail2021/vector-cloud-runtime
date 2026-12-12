@@ -15,6 +15,8 @@ import time
 import re
 import html
 import datetime
+from uuid import uuid4
+import recycle_store
 from json_store import read_json, atomic_write_json, locked, JsonStoreError
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -59,12 +61,13 @@ def save_tasks(tasks):
         atomic_write_json(TASKS_JSON_PATH, tasks)
 
 
-def add_task(text, category="Общее", priority="medium", deadline=None):
+def add_task(text, category="Общее", priority="medium", deadline=None, *, workspace_create_key=None):
     with locked(TASKS_JSON_PATH):
         tasks = load_tasks()
-        new_id = (max([t.get("id", 0) for t in tasks]) + 1) if tasks else 1
+        new_id = recycle_store.allocate_id(TASKS_JSON_PATH, tasks)
         new_task = {
             "id": new_id,
+            "record_uid": uuid4().hex,
             "text": text.strip(),
             "category": category,
             "priority": priority,
@@ -72,6 +75,8 @@ def add_task(text, category="Общее", priority="medium", deadline=None):
             "deadline": deadline,
             "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         }
+        if workspace_create_key:
+            new_task["workspace_create_key"] = workspace_create_key
         tasks.insert(0, new_task)
         save_tasks(tasks)
         return new_task
@@ -126,23 +131,23 @@ def toggle_or_archive_task(task_id):
                 return t, action
         return None, None
 
-def delete_task(task_id):
+def _remove_tasks(matches):
     with locked(TASKS_JSON_PATH):
-        tasks = load_tasks()
-        orig_len = len(tasks)
-        tasks = [t for t in tasks if t.get("id") != task_id]
-        if len(tasks) != orig_len:
-            save_tasks(tasks)
-            return True
-        return False
+        records = load_tasks()
+        selected = [record for record in records if matches(record)]
+        if selected:
+            ids = {record["id"] for record in selected}
+            recycle_store.remember(TASKS_JSON_PATH, records, selected, save_tasks)
+            save_tasks([record for record in records if record["id"] not in ids])
+        return len(selected)
+
+
+
+def delete_task(task_id):
+    return bool(_remove_tasks(lambda record: record["id"] == task_id))
 
 def clear_completed_tasks():
-    with locked(TASKS_JSON_PATH):
-        tasks = load_tasks()
-        pending = [t for t in tasks if t.get("status") not in ["done", "completed"]]
-        removed_count = len(tasks) - len(pending)
-        save_tasks(pending)
-        return removed_count
+    return _remove_tasks(lambda record: record.get("status") in ("done", "completed"))
 
 def get_tasks_hud_text(filter_mode="all", page=1, page_size=6):
     all_raw = load_tasks()
@@ -241,6 +246,7 @@ def get_tasks_hud_markup(filter_mode="all", page=1, page_size=6):
         row = [{"text": btn_title, "callback_data": f"task_toggle_{t_id}_{filter_mode}_{curr_page}"}]
         if is_done:
             row.append({"text": "В архив", "callback_data": f"task_del_{t_id}_{filter_mode}_{curr_page}"})
+        row.append({"text": "Удалить", "callback_data": f"task_trash_{t_id}_{filter_mode}_{curr_page}"})
         rows.append(row)
 
     if total_pages > 1:
