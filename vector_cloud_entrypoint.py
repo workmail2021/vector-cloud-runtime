@@ -13,7 +13,6 @@ import os
 import sys
 import time
 import json
-import hmac
 import threading
 import urllib.parse
 import urllib.request
@@ -27,7 +26,7 @@ import diary_web_server
 import workspace_bridge
 
 PORT = int(os.environ.get("PORT", 8088))
-SYNC_SECRET = os.environ.get("VECTOR_SYNC_SECRET", "vec_sec_99a8b7c6d5e4f3a2b1029384756")
+SYNC_SECRET = diary_web_server.get_sync_secret()
 MAX_PAYLOAD_SIZE = 1024 * 1024  # 1 МБ
 
 REDIS_URL = os.environ.get("REDIS_URL")
@@ -188,9 +187,8 @@ class VectorCloudHandler(SimpleHTTPRequestHandler):
         if path == "/api/sync_notes":
             if not self._check_rate_limit(is_sync=True):
                 return
-            req_sec = query.get("secret", [""])[0] or self.headers.get("X-Sync-Secret", "")
-            if not hmac.compare_digest(str(req_sec).strip(), str(SYNC_SECRET).strip()):
-                return self._send_json({"ok": False, "error": "Unauthorized"}, 401)
+            if not diary_web_server._require_sync_secret(self, query, SYNC_SECRET):
+                return
             
             notes_file = os.path.join(BASE_DIR, "notes.json")
             notes_data = []
@@ -237,9 +235,8 @@ class VectorCloudHandler(SimpleHTTPRequestHandler):
             return self._send_json({"ok": False, "error": "Payload Too Large (Max 1MB allowed)"}, 413)
 
         if path == "/api/sync_notes":
-            req_sec = query.get("secret", [""])[0] or self.headers.get("X-Sync-Secret", "")
-            if not hmac.compare_digest(str(req_sec).strip(), str(SYNC_SECRET).strip()):
-                return self._send_json({"ok": False, "error": "Unauthorized"}, 401)
+            if not diary_web_server._require_sync_secret(self, query, SYNC_SECRET):
+                return
 
             if content_len == 0:
                 return self._send_json({"ok": False, "error": "Empty body"}, 400)

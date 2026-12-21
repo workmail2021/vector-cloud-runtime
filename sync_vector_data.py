@@ -17,7 +17,7 @@ import ssl
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 NOTES_FILE = os.path.join(BASE_DIR, "notes.json")
 REMOTE_URL = os.environ.get("VECTOR_REMOTE_URL", "https://vector-ai-assistant-u73o.onrender.com").strip().rstrip("/")
-SYNC_SECRET = os.environ.get("VECTOR_SYNC_SECRET", "vec_sec_99a8b7c6d5e4f3a2b1029384756").strip()
+SYNC_SECRET = (os.environ.get("VECTOR_SYNC_SECRET") or "").strip()
 
 def check_status():
     ctx = ssl.create_default_context()
