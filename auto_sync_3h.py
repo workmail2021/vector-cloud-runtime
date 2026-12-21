@@ -28,7 +28,7 @@ BOXING_SECRET = "bx_sec_7f9a1c83e4b2d56a9018e3f47b2c918a"
 BOXING_DB_LOCAL = os.path.expanduser("~/projects/boxing-sc-lab/data/athletes_db.json")
 
 VECTOR_URL = "https://vector-ai-assistant-u73o.onrender.com"
-VECTOR_SECRET = "vec_sec_99a8b7c6d5e4f3a2b1029384756"
+VECTOR_SECRET = (os.environ.get("VECTOR_SYNC_SECRET") or "").strip()
 VECTOR_NOTES_LOCAL = os.path.join(PROJECT_ROOT, "notes.json")
 
 def log(msg: str):
