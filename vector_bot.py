@@ -132,6 +132,7 @@ from cloud_storage_module import (
     save_text_to_cloud,
     load_cloud_index,
     save_cloud_index,
+    save_cloud_telegram_reference,
     detect_category,
     CLOUD_PAGE_STATE,
     CLOUD_CAT_STATE,
@@ -1627,6 +1628,7 @@ def download_and_transcribe_voice(file_id, update_id):
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     ogg_path = None
     wav_path = None
+    downloaded = False
     try:
         f_url = f"https://api.telegram.org/bot{token}/getFile?file_id={file_id}"
         req = urllib.request.Request(f_url)
@@ -1638,6 +1640,7 @@ def download_and_transcribe_voice(file_id, update_id):
                 file_name = f"voice_{update_id}_{int(time.time())}.ogg"
                 ogg_path = os.path.join(DOWNLOAD_DIR, file_name)
                 urllib.request.urlretrieve(dl_url, ogg_path)
+                downloaded = True
                 
                 wav_path = ogg_path.replace(".ogg", ".wav")
                 if os.path.exists(FFMPEG_BIN):
@@ -1651,16 +1654,71 @@ def download_and_transcribe_voice(file_id, update_id):
                         with sr.AudioFile(wav_path) as source:
                             audio_data = r.record(source)
                             recognized_text = r.recognize_google(audio_data, language="ru-RU")
-                            if os.path.exists(wav_path):
-                                try: os.remove(wav_path)
-                                except Exception: pass
                             return ogg_path, recognized_text
-    except Exception as e:
-        print(f"Ошибка транскрибации голоса: {e}")
-        if wav_path and os.path.exists(wav_path):
-            try: os.remove(wav_path)
-            except Exception: pass
-    return ogg_path, None
+    except Exception as exc:
+        print(f"Ошибка обработки голосового сообщения: {type(exc).__name__}")
+    finally:
+        for temp_path in (wav_path, None if downloaded else ogg_path):
+            if temp_path:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+    return (ogg_path if downloaded else None), None
+
+VOICE_PREVIEWS = {}
+VOICE_PREVIEW_TTL = 30 * 60
+VOICE_PREVIEW_TITLE = "Проверьте расшифровку голосового сообщения"
+VOICE_PREVIEW_MARKUP = {"inline_keyboard": [[
+    {"text": "Подтвердить", "callback_data": "voice_preview_apply"},
+    {"text": "Отмена", "callback_data": "voice_preview_cancel"},
+]]}
+
+
+def _voice_preview_text(transcript):
+    visible = transcript[:3600]
+    if len(transcript) > len(visible):
+        visible += "…"
+    return (
+        f"{VOICE_PREVIEW_TITLE}\n\n{visible}"
+        "\n\nЧтобы исправить текст, отправьте его ответом на это сообщение."
+    )
+
+
+def _show_voice_preview(chat_id, transcript, path, user_name):
+    now = time.monotonic()
+    for key, draft in list(VOICE_PREVIEWS.items()):
+        if draft["expires"] <= now:
+            VOICE_PREVIEWS.pop(key, None)
+    res = send_api_request("sendMessage", {
+        "chat_id": chat_id,
+        "text": _voice_preview_text(transcript),
+        "reply_markup": VOICE_PREVIEW_MARKUP,
+    })
+    message_id = (res or {}).get("result", {}).get("message_id")
+    if not message_id:
+        save_note(transcript, note_type="голос")
+        return
+    VOICE_PREVIEWS[(chat_id, message_id)] = {
+        "text": transcript, "path": path, "user_name": user_name,
+        "expires": now + VOICE_PREVIEW_TTL,
+    }
+
+
+def _handle_voice_preview_callback(chat_id, message_id, action):
+    draft = VOICE_PREVIEWS.pop((chat_id, message_id), None)
+    if not draft or draft["expires"] <= time.monotonic():
+        send_api_request("sendMessage", {"chat_id": chat_id, "text": "Черновик истёк. Отправьте аудио ещё раз."})
+        return
+    apply = action == "voice_preview_apply"
+    status = "Расшифровка подтверждена." if apply else "Отменено."
+    send_api_request("editMessageText", {
+        "chat_id": chat_id, "message_id": message_id, "text": status,
+        "reply_markup": {"inline_keyboard": []},
+    })
+    if apply:
+        process_command_text(chat_id, draft["text"], is_voice=True, voice_file=draft["path"], user_name=draft["user_name"])
+
 
 def handle_callback(cb):
     cb_id = cb.get("id")
@@ -1675,7 +1733,8 @@ def handle_callback(cb):
         return
 
     # Anti-flood: игнорировать повторные нажатия той же кнопки в течение 1 секунды
-    cb_key = f"{chat_id}:{cb_data}"
+    is_voice_preview = cb_data in ("voice_preview_apply", "voice_preview_cancel")
+    cb_key = f"{chat_id}:{msg_id}:{cb_data}" if is_voice_preview else f"{chat_id}:{cb_data}"
     with _cb_lock:
         now = time.time()
         if cb_key in _last_callback and now - _last_callback[cb_key] < 1.0:
@@ -1692,6 +1751,10 @@ def handle_callback(cb):
     is_guest = (int(chat_id) != AUTHORIZED_CHAT_ID)
 
     if is_guest:
+        return
+
+    if is_voice_preview:
+        _handle_voice_preview_callback(chat_id, msg_id, cb_data)
         return
 
     if not cb_data.startswith(("diary_add_", "diary_move_")):
@@ -2851,7 +2914,8 @@ def setup_bot_commands():
         {"command": "work", "description": "Направление Работа"},
         {"command": "security", "description": "Кибер-Щит 24/7"},
         {"command": "pc", "description": "Управление ПК Linux"},
-        {"command": "briefing", "description": "Сводка дня"}
+        {"command": "briefing", "description": "Сводка дня"},
+        {"command": "backup_status", "description": "Статус резервной копии ежедневника"}
     ]
     # Регистрация во всех скоупах и языках для гарантированного сброса кэша Telegram
     for scope_type in ["default", "all_private_chats"]:
@@ -2899,6 +2963,22 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
     cid = int(sender_chat_id)
     if text.startswith("/"):
         _clear_diary_pending(cid)
+
+    if text_lower == "/backup_status":
+        path = os.path.join(PROJECT_ROOT, "data_backup", "diary_safety", "last_verified.json")
+        try:
+            report = read_json(path, dict)
+        except JsonStoreError:
+            report = {}
+        if isinstance(report, dict) and report.get("verified_at"):
+            when = html.escape(str(report["verified_at"]).replace("T", " "))
+            count = html.escape(str(report.get("entries", "—")))
+            sync = "подтверждена при проверке" if report.get("cloud_status") == "synced" else "ожидает подтверждения"
+            message = f"<b>Резервная копия ежедневника</b>\nПроверена: {when}\nЗаписей: {count}\nСинхронизация с облаком: {sync}."
+        else:
+            message = "Проверенная локальная копия ежедневника пока не зарегистрирована."
+        send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": message, "parse_mode": "HTML"})
+        return
 
     # 0.00x КИБЕРБЕЗОПАСНОСТЬ & ЦЕНТР УПРАВЛЕНИЯ ПК (Умный фильтр триггеров)
     if text_lower in ["/security", "/sec", "/cyber", "киберзащита", "кибер-щит", "киберщит", "киберстраж", "центр защиты", "статус безопасности"]:
@@ -3150,7 +3230,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
                 send_telegram_file(
                     sender_chat_id,
                     zip_file,
-                    caption="<b>Полный архив базы данных экосистемы ВЕКТОР + BOXING LAB</b>\n\nВключает: <code>tasks.json</code>, <code>notes.json</code>, <code>diary.json</code>, <code>athletes_db.json</code>."
+                    caption="<b>Архив доступных баз ВЕКТОР и BOXING LAB</b>"
                 )
             finally:
                 try:
@@ -3161,7 +3241,7 @@ def process_command_text(sender_chat_id, text, is_voice=False, voice_file=None, 
         else:
             send_api_request("sendMessage", {
                 "chat_id": sender_chat_id,
-                "text": "<b>[!] Ошибка создания архива бэкапа.</b> Проверьте доступность диска.",
+                "text": "<b>[!] Не удалось создать архив.</b> Проверьте наличие файлов баз и доступность диска.",
                 "parse_mode": "HTML"
             })
             return
@@ -3625,18 +3705,37 @@ def process_single_update(update):
     if int(sender_chat_id) != AUTHORIZED_CHAT_ID:
         return
 
+    reply = msg.get("reply_to_message") or {}
+    reply_id = reply.get("message_id")
+    draft = VOICE_PREVIEWS.get((sender_chat_id, reply_id))
+    edited_text = (msg.get("text") or "").strip()
+    if draft and edited_text:
+        if draft["expires"] > time.monotonic():
+            draft["text"] = edited_text
+            send_api_request("editMessageText", {
+                "chat_id": sender_chat_id, "message_id": reply_id,
+                "text": _voice_preview_text(edited_text),
+                "reply_markup": VOICE_PREVIEW_MARKUP,
+            })
+        else:
+            _handle_voice_preview_callback(sender_chat_id, reply_id, "voice_preview_cancel")
+        return
+    if edited_text and (reply.get("text") or "").startswith(VOICE_PREVIEW_TITLE):
+        _handle_voice_preview_callback(sender_chat_id, reply_id, "voice_preview_cancel")
+        return
+
     # 1. ГОЛОСОВЫЕ СООБЩЕНИЯ
     if "voice" in msg:
         file_id = msg["voice"]["file_id"]
         ogg_path, recognized_text = download_and_transcribe_voice(file_id, update_id)
         if recognized_text:
-            process_command_text(sender_chat_id, recognized_text, is_voice=True, voice_file=ogg_path, user_name=user_name)
+            _show_voice_preview(sender_chat_id, recognized_text, ogg_path, user_name)
         else:
-            if int(sender_chat_id) == AUTHORIZED_CHAT_ID:
+            if ogg_path:
                 note_id = save_note(f"Голосовая заметка сохранена в {ogg_path}", note_type="голос")
-                confirm_text = f"<b>Голосовое сообщение #{note_id} сохранено!</b>\n\nФайл: <code>{ogg_path}</code>"
+                confirm_text = f"<b>Голосовое сообщение #{note_id} сохранено!</b>\n\nФайл: <code>{html.escape(ogg_path)}</code>"
             else:
-                confirm_text = "[!] Не удалось распознать голос. Попробуйте надиктовать еще раз или напишите текстом!"
+                confirm_text = "[!] Не удалось загрузить голосовое сообщение. Отправьте его еще раз."
             send_api_request("sendMessage", {"chat_id": sender_chat_id, "text": confirm_text, "parse_mode": "HTML"})
         return
 
@@ -3656,9 +3755,7 @@ def process_single_update(update):
                 post_cap = f"{tag} #видео\n<b>{html.escape(file_name)}</b>\n\n<i>Раздел: {target_cat}</i>"
                 res_chan = send_telegram_file(target_chan, dest_path, caption=post_cap)
                 if res_chan and res_chan.get("ok"):
-                    c_entry["msg_id"] = res_chan["result"]["message_id"]
-                    c_entry["channel"] = str(target_chan)
-                    save_cloud_index(load_cloud_index())
+                    save_cloud_telegram_reference(c_entry, res_chan["result"]["message_id"], target_chan)
 
             confirm_txt = (
                 f"<b>ВИДЕОФАЙЛ СОХРАНЕН В ОБЛАКО!</b>\n\n"
@@ -3796,9 +3893,7 @@ def process_single_update(update):
                     post_cap = f"{tag} #фото\n<b>{html.escape(file_name)}</b>\n\n<i>Раздел: {target_cat}</i>"
                     res_chan = send_telegram_file(target_chan, dest_path, caption=post_cap)
                     if res_chan and res_chan.get("ok"):
-                        c_entry["msg_id"] = res_chan["result"]["message_id"]
-                        c_entry["channel"] = str(target_chan)
-                        save_cloud_index(load_cloud_index())
+                        save_cloud_telegram_reference(c_entry, res_chan["result"]["message_id"], target_chan)
 
                 confirm_txt = (
                     f"<b>ФОТОГРАФИЯ СОХРАНЕНА В ОБЛАКО!</b>\n\n"
@@ -3903,9 +3998,7 @@ def process_single_update(update):
                     post_cap = f"{tag} #фото #оригинал\n<b>{html.escape(file_name)}</b>\n\n<i>Раздел: {target_cat}</i>"
                     res_chan = send_telegram_file(target_chan, dest_path, caption=post_cap)
                     if res_chan and res_chan.get("ok"):
-                        c_entry["msg_id"] = res_chan["result"]["message_id"]
-                        c_entry["channel"] = str(target_chan)
-                        save_cloud_index(load_cloud_index())
+                        save_cloud_telegram_reference(c_entry, res_chan["result"]["message_id"], target_chan)
 
                 confirm_txt = (
                     f"<b>ОРИГИНАЛ ФОТО СОХРАНЕН В ОБЛАКО!</b>\n\n"
@@ -3940,9 +4033,7 @@ def process_single_update(update):
                     post_cap = f"{tag} <b>{html.escape(file_name)}</b>\n\n<i>Раздел: {cat_name}</i>"
                     res_chan = send_telegram_file(target_chan, dest_path, caption=post_cap)
                     if res_chan and res_chan.get("ok"):
-                        c_entry["msg_id"] = res_chan["result"]["message_id"]
-                        c_entry["channel"] = str(target_chan)
-                        save_cloud_index(load_cloud_index())
+                        save_cloud_telegram_reference(c_entry, res_chan["result"]["message_id"], target_chan)
 
                 cloud_msg = (
                     f"<b>ДОКУМЕНТ СОХРАНЕН В ЛИЧНОЕ ОБЛАКО!</b>\n\n"

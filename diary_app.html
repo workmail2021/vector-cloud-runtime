@@ -629,6 +629,8 @@
     .workspace-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
     #workspace-pagination button { flex:1; min-height:44px; }
     #workspace-text { display:block; width:100%; min-height:160px; resize:vertical; }
+    .quick-add { margin:0 auto 12px; max-width:720px; padding:0 16px; }
+    .quick-add [role="group"] { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
     [hidden] { display:none !important; }
   </style>
 </head>
@@ -640,9 +642,17 @@
     <button type="button" class="pill" data-workspace="notes" aria-pressed="false">Заметки</button>
     <button type="button" class="pill" data-workspace="trash" aria-pressed="false">Корзина</button>
   </nav>
+  <div class="quick-add">
+    <button type="button" class="btn-primary" id="quick-add" aria-expanded="false" aria-controls="quick-add-options">+ Добавить</button>
+    <div id="quick-add-options" role="group" aria-label="Тип записи" hidden>
+      <button type="button" class="btn-ghost" id="quick-add-task">Задача</button>
+      <button type="button" class="btn-ghost" id="quick-add-note">Заметка</button>
+      <button type="button" class="btn-ghost" id="btn-open-add">Событие</button>
+    </div>
+  </div>
   <section id="workspace-panel" class="workspace-panel" hidden>
     <h1 id="workspace-title"></h1>
-    <button type="button" class="btn-primary" id="workspace-add">+ Добавить</button>
+    <button type="button" class="btn-ghost" id="workspace-draft" hidden>Открыть черновик</button>
     <div id="workspace-note-filters" class="workspace-filters" role="group" aria-label="Темы заметок" hidden>
       <button type="button" class="pill active" data-note-category="" aria-pressed="true">Все</button>
       <button type="button" class="pill" data-note-category="Работа" aria-pressed="false">Работа</button>
@@ -676,6 +686,7 @@
         <button type="submit" class="btn-primary">Сохранить</button>
         <button type="button" class="btn-ghost" id="workspace-delete">Удалить</button>
         <button type="button" class="btn-ghost" id="workspace-back">К списку</button>
+        <button type="button" class="btn-ghost" id="workspace-discard" hidden>Удалить черновик</button>
       </div>
     </form>
   </section>
@@ -685,7 +696,6 @@
         <div class="brand-title">ВЕКТОР // ЕЖЕДНЕВНИК <span style="font-size:11px; color:var(--muted); font-weight:700;">v2.6.1</span></div>
         <div class="brand-sub" id="status-line">Загрузка ежедневника...</div>
       </div>
-      <button type="button" class="btn-primary" id="btn-open-add">+ ДОБАВИТЬ</button>
     </div>
 
     <div class="alert-banner" id="error-banner"></div>
@@ -1140,7 +1150,9 @@
 
       const [yy, mm] = state.selectedDate.split('-').map(Number);
       document.getElementById('status-line').textContent =
-        `Синхронизировано • ${MONTHS_GEN[mm] || ''} ${yy}`;
+        data.warning === 'redis_sync_pending'
+          ? 'Сохранено на сервере. Резервная запись ожидает синхронизации.'
+          : `Обновлено • ${MONTHS_GEN[mm] || ''} ${yy}`;
 
       renderWeekStrip();
       renderView();
@@ -1673,12 +1685,6 @@
     }
 
     // Bind static events
-    document.getElementById('btn-open-add').addEventListener('click', () => {
-      if (guardCacheReadOnly()) return;
-      haptic('light');
-      openCreateModal({ kind: state.kindFilter === 'event' ? 'event' : 'training' });
-    });
-
     document.getElementById('btn-close-modal').addEventListener('click', closeModal);
     document.getElementById('entry-modal').addEventListener('click', (e) => {
       if (e.target.id === 'entry-modal') closeModal();
@@ -1940,7 +1946,10 @@
       const textInput = byId('workspace-text');
       const doneInput = byId('workspace-done');
       const pagination = byId('workspace-pagination');
-      const addButton = byId('workspace-add');
+      const draftButton = byId('workspace-draft');
+      const discardButton = byId('workspace-discard');
+      const addButton = byId('quick-add');
+      const addOptions = byId('quick-add-options');
       const deleteButton = byId('workspace-delete');
       const categoryInput = byId('workspace-category');
       const categoryRow = byId('workspace-category-row');
@@ -1965,7 +1974,36 @@
       });
       const dirty = () => current && (textInput.value !== current.text ||
         (current.id && resource === 'tasks' && doneInput.checked !== current.done));
-      const allowLeave = () => !dirty() || window.confirm('Закрыть запись без сохранения правок?');
+      const draftStore = safeLocalStorage();
+      const ownerId = tg?.initData && tg?.initDataUnsafe?.user?.id;
+      const draftKey = () => ownerId && `vector_draft_v1:${ownerId}:${resource}`;
+      function readDraft() {
+        try {
+          return JSON.parse(draftKey() && draftStore?.getItem(draftKey())) || null;
+        } catch (_) {
+          return null;
+        }
+      }
+      function writeDraft() {
+        if (!current || !draftKey() || !draftStore) return false;
+        try {
+          draftStore.setItem(draftKey(), JSON.stringify({
+            item: {id: current.id, revision: current.revision},
+            text: textInput.value, done: doneInput.checked, category: categoryInput.value,
+            request: lastRequest
+          }));
+          discardButton.hidden = false;
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+      function clearDraft() {
+        try { if (draftKey()) draftStore?.removeItem(draftKey()); } catch (_) {}
+        discardButton.hidden = true;
+      }
+      const allowLeave = () => !dirty() || writeDraft() ||
+        window.confirm('Закрыть запись без сохранения правок?');
       function message(response, fallback) {
         if (response.status === 409 || response.status === 404) {
           status.textContent = 'Запись изменилась или удалена в боте. Скопируй введённый текст и открой запись заново.';
@@ -1983,7 +2021,7 @@
         current = null;
         lastRequest = null;
         editor.hidden = true;
-        addButton.hidden = resource === 'trash';
+        draftButton.hidden = resource === 'trash' || !readDraft();
         filters.hidden = resource !== 'notes';
         noteSearch.hidden = resource !== 'notes';
         clearSearch.hidden = !noteQuery;
@@ -2058,6 +2096,15 @@
       }
 
       async function open(item) {
+        const draft = readDraft();
+        if (draft?.item?.id === item.id) {
+          showDraft(draft);
+          return;
+        }
+        if (draft) {
+          status.textContent = 'Сначала отправь или удали черновик в этом разделе.';
+          return;
+        }
         const version = ++generation;
         status.textContent = 'Загрузка записи…';
         const response = await request('get', {id: item.id, revision: item.revision});
@@ -2070,6 +2117,17 @@
         showEditor(response.data.item);
       }
 
+      function showDraft(draft) {
+        generation++;
+        showEditor(draft.item);
+        textInput.value = draft.text || '';
+        doneInput.checked = !!draft.done;
+        categoryInput.value = draft.category || 'Общее';
+        lastRequest = draft.request;
+        discardButton.hidden = false;
+        status.textContent = lastRequest ? 'Ожидает отправки. Нажми «Сохранить», чтобы повторить.' : 'Черновик на этом устройстве.';
+      }
+
       function showEditor(item = {text: ''}) {
         current = item;
         lastRequest = null;
@@ -2077,7 +2135,8 @@
         pagination.hidden = true;
         retryList.hidden = true;
         editor.hidden = false;
-        addButton.hidden = true;
+        draftButton.hidden = true;
+        discardButton.hidden = true;
         filters.hidden = true;
         noteSearch.hidden = true;
         textInput.value = item.text || '';
@@ -2105,6 +2164,7 @@
         if (lastRequest?.fingerprint !== fingerprint) {
           lastRequest = {fingerprint, id: crypto.randomUUID()};
         }
+        const savedDraft = action !== 'delete' && writeDraft();
         busy = true;
         for (const input of editor.elements) input.disabled = true;
         status.textContent = action === 'delete' ? 'Удаление…' : 'Сохранение…';
@@ -2113,8 +2173,12 @@
         busy = false;
         if (!response.data.ok) {
           message(response, 'Изменение не подтверждено. Проверь текст и повтори попытку.');
+          if (savedDraft && (response.status === 0 || response.status >= 500)) {
+            status.textContent = 'Ожидает отправки. Черновик сохранён на этом устройстве.';
+          }
           return;
         }
+        clearDraft();
         lastRequest = null;
         if (action === 'delete') {
           await list();
@@ -2128,28 +2192,66 @@
         }
       }
 
-      for (const button of navigation) {
-        button.addEventListener('click', () => {
-          const destination = button.dataset.workspace;
-          if (destination === resource || busy || !allowLeave()) return;
-          generation++;
-          resource = destination;
-          current = null;
-          page = 0;
-          diary.hidden = resource !== 'diary';
-          panel.hidden = resource === 'diary';
-          for (const entry of navigation) {
-            const active = entry === button;
-            entry.classList.toggle('active', active);
-            entry.setAttribute('aria-pressed', String(active));
-          }
-          if (resource !== 'diary') {
-            byId('workspace-title').textContent = button.textContent;
-            addButton.textContent = resource === 'tasks' ? '+ Задача' : '+ Заметка';
+      function selectSection(button, create = false) {
+        const destination = button.dataset.workspace;
+        if (busy || (destination === resource && !create) || !allowLeave()) return false;
+        generation++;
+        resource = destination;
+        current = null;
+        page = 0;
+        diary.hidden = resource !== 'diary';
+        panel.hidden = resource === 'diary';
+        for (const entry of navigation) {
+          const active = entry === button;
+          entry.classList.toggle('active', active);
+          entry.setAttribute('aria-pressed', String(active));
+        }
+        if (resource !== 'diary') {
+          byId('workspace-title').textContent = button.textContent;
+          if (create) {
+            const draft = readDraft();
+            if (draft) showDraft(draft);
+            else showEditor();
+          } else {
             list();
           }
+        }
+        return true;
+      }
+      function setAddOptions(open) {
+        addOptions.hidden = !open;
+        addButton.setAttribute('aria-expanded', String(open));
+      }
+      for (const button of navigation) {
+        button.addEventListener('click', () => {
+          if (selectSection(button)) setAddOptions(false);
         });
       }
+      addButton.addEventListener('click', () => setAddOptions(addOptions.hidden));
+      for (const [id, destination] of [['quick-add-task', 'tasks'], ['quick-add-note', 'notes']]) {
+        byId(id).addEventListener('click', () => {
+          if (selectSection(navigation.find(entry => entry.dataset.workspace === destination), true)) setAddOptions(false);
+        });
+      }
+      byId('btn-open-add').addEventListener('click', () => {
+        if (guardCacheReadOnly()) return;
+        if (resource !== 'diary' && !selectSection(navigation[0])) return;
+        setAddOptions(false);
+        openCreateModal({kind: 'event'});
+      });
+      draftButton.addEventListener('click', () => {
+        const draft = readDraft();
+        if (draft) showDraft(draft);
+      });
+      discardButton.addEventListener('click', () => {
+        if (busy || !window.confirm('Удалить черновик на этом устройстве?')) return;
+        clearDraft();
+        list();
+      });
+      editor.addEventListener('input', () => {
+        if (dirty()) writeDraft();
+        else clearDraft();
+      });
       noteSearch.addEventListener('submit', (event) => {
         event.preventDefault();
         noteQuery = searchQuery.value.trim();
@@ -2176,7 +2278,6 @@
           list();
         });
       }
-      addButton.addEventListener('click', () => { generation++; showEditor(); });
       retryList.addEventListener('click', list);
       function changePage(delta) {
         page += delta;

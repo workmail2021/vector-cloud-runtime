@@ -514,7 +514,7 @@ def add_entry(
             suggested = suggest_next_free_slot_in_entries(store["entries"], clean_date, clean_time, clean_dur)
             raise DiaryConflictError(conflicts, suggested)
 
-        now_iso = now_local().isoformat(timespec="seconds")
+        now_iso = now_local().isoformat(timespec="microseconds")
         seq = store["next_seq"]
         store["next_seq"] = seq + 1
         entry = {
@@ -596,7 +596,7 @@ def update_entry(
         item["duration_min"] = new_dur
         item["status"] = new_status
         item["notes"] = new_notes
-        item["updated_at"] = now_local().isoformat(timespec="seconds")
+        item["updated_at"] = now_local().isoformat(timespec="microseconds")
         save_store(store, target)
         return dict(item)
 
@@ -609,7 +609,7 @@ def toggle_entry_done(entry_id: str, path: str | None = None) -> dict | None:
         if not item:
             return None
         item["status"] = "planned" if item.get("status") == "done" else "done"
-        item["updated_at"] = now_local().isoformat(timespec="seconds")
+        item["updated_at"] = now_local().isoformat(timespec="microseconds")
         save_store(store, target)
         return dict(item)
 
@@ -623,7 +623,7 @@ def delete_entry(entry_id: str, path: str | None = None) -> bool:
         store["entries"] = [e for e in store["entries"] if e.get("id") != eid]
         if len(store["entries"]) == orig_len:
             return False
-        store["deleted"][eid] = now_local().isoformat(timespec="seconds")
+        store["deleted"][eid] = now_local().isoformat(timespec="microseconds")
         save_store(store, target)
         return True
 

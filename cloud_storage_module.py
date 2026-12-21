@@ -55,7 +55,14 @@ class ThreadSafeCloudState:
 
 CLOUD_PAGE_STATE = ThreadSafeCloudState()
 CLOUD_CAT_STATE = ThreadSafeCloudState()
-_INDEX_LOCK = threading.Lock()
+_INDEX_LOCK = threading.RLock()
+
+def get_cloud_entry_name(entry: dict) -> str:
+    """ Единая точка получения имени файла: original_name or name or saved_name or 'Файл' """
+    if not entry or not isinstance(entry, dict):
+        return "Файл"
+    return entry.get("original_name") or entry.get("name") or entry.get("saved_name") or "Файл"
+
 
 def resolve_cloud_file_path(entry: dict) -> str:
     """
@@ -280,6 +287,19 @@ def save_cloud_index(index_data):
             os.chmod(mirror_path, 0o600)
         except Exception:
             pass
+
+def save_cloud_telegram_reference(file_entry, message_id, channel_id):
+    """Attach the Telegram copy to the current entry without overwriting the index."""
+    with _INDEX_LOCK:
+        index = load_cloud_index()
+        for entry in index:
+            if entry.get("id") == file_entry["id"] and entry.get("path") == file_entry["path"]:
+                entry["tg_message_id"] = message_id
+                entry["tg_channel_id"] = str(channel_id)
+                entry.pop("message_thread_id", None)
+                save_cloud_index(index)
+                return
+
 
 def detect_category(file_name, default_category="3_Общее"):
     name_lower = file_name.lower()
@@ -556,6 +576,31 @@ def save_text_to_cloud(text_content, title="Документ", category="Общ�
 
     return entry
 
+def secure_shred_file(file_path: str):
+    """ Надежное уничтожение временного расшифрованного файла (shred -u) """
+    if not file_path or not os.path.exists(file_path):
+        return
+    # Защита от случайного удаления не-временных файлов
+    if os.path.commonpath(("/tmp/vector_dec", os.path.realpath(file_path))) != "/tmp/vector_dec":
+        return
+    try:
+        import subprocess
+        subprocess.run(["shred", "-u", file_path], timeout=5, check=False)
+    except Exception:
+        pass
+    if os.path.exists(file_path):
+        try:
+            sz = os.path.getsize(file_path)
+            with open(file_path, "wb") as f:
+                f.write(b"\x00" * min(sz, 1048576))
+            os.remove(file_path)
+        except Exception:
+            try:
+                os.remove(file_path)
+            except Exception:
+                pass
+
+
 def prepare_cloud_file_for_send(file_id: int):
     """
     Подготавливает файл для отправки владельцу в Telegram.
@@ -685,6 +730,86 @@ def format_file_size(size_bytes):
 
 def get_cloud_category_icon(category):
     return ""
+
+def sync_disk_files_to_cloud_index() -> int:
+    """
+    Авто-сканер диска: находит файлы в каталогах хранилища (1_Спорт, 2_Работа, 3_Общее),
+    которых нет в cloud_index.json, добавляет их в индекс и индексирует в FTS5.
+    Возвращает количество добавленных файлов.
+    """
+    init_cloud()
+    index = load_cloud_index()
+    existing_paths = {os.path.abspath(e["path"]) for e in index if e.get("path")}
+    existing_hashes = {e.get("sha256") for e in index if e.get("sha256")}
+
+    cats = get_cloud_categories()
+    added_count = 0
+
+    for cat in cats:
+        cat_dir = os.path.join(CLOUD_BASE_DIR, cat)
+        if not os.path.exists(cat_dir):
+            continue
+        for root, dirs, files in os.walk(cat_dir):
+            if "/." in root:
+                continue
+            for fname in files:
+                if fname.startswith(".") or fname.endswith(".tmp") or fname.endswith(".db"):
+                    continue
+                fpath = os.path.abspath(os.path.join(root, fname))
+                if fpath in existing_paths:
+                    continue
+
+                fhash = calculate_file_sha256(fpath)
+                if fhash and fhash in existing_hashes:
+                    # Самоисцеление путей: если путь в индексе сломан, обновляем его
+                    for existing in index:
+                        if existing.get("sha256") == fhash and not os.path.exists(existing.get("path", "")):
+                            existing["path"] = fpath
+                            existing_paths.add(fpath)
+                            added_count += 1
+                            break
+                    continue
+
+                fsize = os.path.getsize(fpath)
+                mtime = os.path.getmtime(fpath)
+                date_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
+                is_enc = fname.endswith(".enc")
+                try:
+                    os.chmod(fpath, 0o600)
+                except Exception:
+                    pass
+
+                new_id = max([e.get("id", 0) for e in index] + [0]) + 1
+                raw_name = fname[:-4] if fname.endswith(".enc") else fname
+                clean_name = sanitize_cloud_filename(raw_name)
+                entry = {
+                    "id": new_id,
+                    "original_name": clean_name,
+                    "saved_name": fname,
+                    "path": fpath,
+                    "category": cat,
+                    "size_bytes": fsize,
+                    "sha256": fhash,
+                    "encrypted": is_enc,
+                    "date": date_str
+                }
+                index.append(entry)
+                existing_paths.add(fpath)
+                if fhash:
+                    existing_hashes.add(fhash)
+                added_count += 1
+
+                if not is_enc:
+                    try:
+                        from cloud_ocr_search import index_file
+                        index_file(fpath, cat)
+                    except Exception:
+                        pass
+
+    if added_count > 0:
+        save_cloud_index(index)
+    return added_count
+
 
 def get_cloud_dashboard_text():
     index = load_cloud_index()

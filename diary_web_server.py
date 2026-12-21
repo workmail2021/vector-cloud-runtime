@@ -376,10 +376,13 @@ def handle_diary_get(
         date_q = query.get("date", [None])[0]
         week_q = query.get("week_start", [None])[0]
         kind_q = (query.get("kind", ["all"])[0] or "all").strip().lower()
+        target = diary_path or diary_engine.DIARY_FILE
         try:
-            day_sched = diary_engine.get_day_schedule(date_q, kind_filter=kind_q, path=diary_path)
-            week_sched = diary_engine.get_week_schedule(week_q or day_sched["date"], kind_filter=kind_q, path=diary_path)
-            upcoming = diary_engine.get_upcoming_entries(include_done=True, kind_filter=kind_q, path=diary_path)
+            with locked(target):
+                day_sched = diary_engine.get_day_schedule(date_q, kind_filter=kind_q, path=target)
+                week_sched = diary_engine.get_week_schedule(week_q or day_sched["date"], kind_filter=kind_q, path=target)
+                upcoming = diary_engine.get_upcoming_entries(include_done=True, kind_filter=kind_q, path=target)
+                redis_pending = os.path.exists(target + ".redis-pending")
         except diary_engine.DiaryValidationError as exc:
             send_json(handler, {"ok": False, "error": exc.code, "message": exc.message}, 400)
             return True
@@ -393,6 +396,7 @@ def handle_diary_get(
             "day": day_sched,
             "week": week_sched,
             "upcoming": upcoming,
+            **({"warning": "redis_sync_pending"} if redis_pending else {}),
         })
         return True
 

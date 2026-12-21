@@ -860,28 +860,29 @@ def get_evening_briefing_card(user_name="Сергей"):
     }
     return "\n".join(lines), markup
 
-def create_full_system_backup_zip():
-    """
-    Создает полный zip-архив всех баз данных экосистемы (задачи, заметки, бокс-лаборатория).
-    """
+def create_full_system_backup_zip() -> str | None:
+    """Archive the available Vector and Boxing Lab data files."""
+    import tempfile
     import zipfile
-    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    zip_path = f"/tmp/vector_ecosystem_backup_{ts}.zip"
-    
-    files_to_pack = [
-        ("tasks.json", "/home/home/Документы/2/tasks.json"),
-        ("notes.json", "/home/home/Документы/2/notes.json"),
-        ("diary.json", "/home/home/Документы/2/diary.json"),
-        ("athletes_db.json", os.path.expanduser("~/projects/boxing-sc-lab/data/athletes_db.json"))
-    ]
-    
-    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for arcname, fpath in files_to_pack:
-            if os.path.exists(fpath):
-                zf.write(fpath, arcname=arcname)
+
+    sources = {
+        "tasks.json": TASKS_JSON_PATH,
+        "notes.json": NOTES_JSON_PATH,
+        "diary.json": _resolve_diary_path(),
+        "athletes_db.json": os.path.expanduser("~/projects/boxing-sc-lab/data/athletes_db.json"),
+    }
+    files_to_pack = {name: path for name, path in sources.items() if os.path.isfile(path)}
+    if not files_to_pack:
+        return None
+
+    zip_path = None
     try:
-        os.chmod(zip_path, 0o600)
-    except Exception:
-        pass
-                
+        fd, zip_path = tempfile.mkstemp(prefix="vector_ecosystem_backup_", suffix=".zip")
+        with os.fdopen(fd, "wb") as file, zipfile.ZipFile(file, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, path in files_to_pack.items():
+                archive.write(path, arcname=name)
+    except OSError:
+        if zip_path:
+            os.unlink(zip_path)
+        return None
     return zip_path

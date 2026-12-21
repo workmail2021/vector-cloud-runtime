@@ -103,4 +103,6 @@ def sync_diary_bidirectional(
             if not os.path.exists(target) or final_store != latest_local:
                 diary_engine.save_store(final_store, target)
 
+        if res.get("warning") == "redis_sync_pending":
+            return True, "redis_sync_pending"
         return True, f"synced:{len(final_store.get('entries', []))}"
